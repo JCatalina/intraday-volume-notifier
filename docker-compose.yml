@@ -1,0 +1,25 @@
+services:
+  intraday-volume-notifier:
+    build: .
+    container_name: intraday-volume-notifier
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      APP_HOST: "0.0.0.0"
+      IVN_DATA_DIR: "/app/data"
+      IVN_API_TOKEN: "${IVN_API_TOKEN:-}"
+      IVN_POLL_INTERVAL_SEC: "${IVN_POLL_INTERVAL_SEC:-25}"
+      IVN_OFFHOURS_INTERVAL_SEC: "${IVN_OFFHOURS_INTERVAL_SEC:-600}"
+      IVN_HTTP_PROXY: "${IVN_HTTP_PROXY:-}"
+    volumes:
+      - ./data:/app/data
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
