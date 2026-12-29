@@ -156,6 +156,7 @@ def create_app(
                 "db": db.stats(),
                 "rules": db.get_rules(),
                 "pulse": mon.get_pulse_snapshot(force=False),
+                "global": mon.get_global_snapshot(force=False),
                 "watchlist": mon.get_watchlist_snapshots(),
                 "radar": mon.get_radar_snapshot(),
                 "recent_events": db.list_events(limit=40),
@@ -168,6 +169,11 @@ def create_app(
     @app.get("/api/pulse", tags=["pulse"])
     def get_pulse(force: bool = Query(False)):
         data = mon.get_pulse_snapshot(force=force)
+        return {"status": "success", "data": data}
+
+    @app.get("/api/global", tags=["global"])
+    def get_global(force: bool = Query(False)):
+        data = mon.get_global_snapshot(force=force)
         return {"status": "success", "data": data}
 
     # ------------------------------------------------------------------

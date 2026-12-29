@@ -18,6 +18,7 @@ from app.calendar_cn import get_market_session, now_cn, now_cn_aware
 from app.config import get_rss_mb, release_memory, settings
 from app.market_data import MarketDataAdapter, market_data
 from app.notifier import NotificationDispatcher
+from app.global_radar import GlobalRadarService, extract_global_anomalies, global_radar
 from app.pulse_engine import IndexPulseService, extract_index_pulse_anomalies, pulse_service
 from app.realtime import RealtimeBroker, realtime_broker
 from app.storage import Storage
@@ -34,12 +35,14 @@ class MonitorService:
         *,
         adapter: Optional[MarketDataAdapter] = None,
         pulse: Optional[IndexPulseService] = None,
+        global_svc: Optional[GlobalRadarService] = None,
         dispatcher: Optional[NotificationDispatcher] = None,
         broker: Optional[RealtimeBroker] = None,
     ) -> None:
         self.storage = storage
         self.adapter = adapter or market_data
         self.pulse = pulse or pulse_service
+        self.global_svc = global_svc or global_radar
         self.dispatcher = dispatcher or NotificationDispatcher(storage)
         self.broker = broker or realtime_broker
 
@@ -49,6 +52,7 @@ class MonitorService:
         self._thread: Optional[threading.Thread] = None
 
         self._pulse_snapshot: Optional[Dict[str, Any]] = None
+        self._global_snapshot: Optional[Dict[str, Any]] = None
         self._watchlist_snapshots: List[Dict[str, Any]] = []
         self._radar_snapshot: Dict[str, Any] = {"items": [], "hit_count": 0, "updated_at": None}
         self._last_scan_ts: float = 0.0
@@ -132,6 +136,15 @@ class MonitorService:
             with self._state_lock:
                 self._pulse_snapshot = pulse_snap
             candidate_events.extend(extract_index_pulse_anomalies(pulse_snap, rules))
+
+            # 1b) 外围风向（纳指期货 / VIX / 韩国KOSPI / 恒生科技；异常隔离不阻塞 A 股主流程）
+            try:
+                global_snap = self.global_svc.get_snapshot(force=force, now_sh=cur_aware, rules=rules)
+                with self._state_lock:
+                    self._global_snapshot = global_snap
+                candidate_events.extend(extract_global_anomalies(global_snap, rules))
+            except Exception as exc:
+                logger.warning("Global radar snapshot failed: %s", exc)
 
             # 2) 自选盯盘（按序拉取，单批次快照 + 单股 1m 分时）
             wl_items = self.storage.list_watchlist(enabled_only=False)
@@ -309,6 +322,33 @@ class MonitorService:
                 self.storage.update_event_notified(saved["id"], sent)
         self.broker.publish("alert", {"event": saved})
         return saved
+
+    def get_global_snapshot(self, force: bool = False) -> Dict[str, Any]:
+        with self._state_lock:
+            snap = self._global_snapshot
+        if force or snap is None:
+            try:
+                rules = self.storage.get_rules()
+                snap = self.global_svc.get_snapshot(force=force, rules=rules)
+                with self._state_lock:
+                    self._global_snapshot = snap
+            except Exception as exc:
+                logger.warning("Global radar fetch failed: %s", exc)
+                if snap is None:
+                    return {
+                        "generated_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+                        "is_daytime_window": False,
+                        "stale": True,
+                        "summary": {
+                            "summary_line": "外围风向：数据暂不可用（外围数据暂缺）",
+                            "mood_code": "unavailable",
+                            "mood_label": "外围数据暂缺",
+                            "mood_tone": "neutral",
+                            "valid_count": 0,
+                        },
+                        "items": [],
+                    }
+        return snap
 
     def get_pulse_snapshot(self, force: bool = False) -> Dict[str, Any]:
         with self._state_lock:
