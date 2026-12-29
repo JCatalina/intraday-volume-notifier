@@ -363,11 +363,25 @@ function renderWatchlistTable() {
         btn.addEventListener("click", async (e) => {
             e.stopPropagation();
             const code = btn.dataset.delCode;
+            btn.disabled = true;
             try {
                 await apiJson(`/api/watchlist/${encodeURIComponent(code)}`, { method: "DELETE" });
                 showToast("已移除盯盘", `标的 ${code} 已从列表移除`, "neutral");
                 await refreshWatchlist();
+                if (state.selectedStockCode === code) {
+                    state.selectedStockCode = state.watchlist[0]?.code || null;
+                    if (state.selectedStockCode) {
+                        loadStockMinute(state.selectedStockCode);
+                    } else {
+                        state.minutePayload = null;
+                        const titleEl = document.getElementById("minuteChartTitle");
+                        const readoutEl = document.getElementById("minuteReadout");
+                        if (titleEl) titleEl.textContent = "个股 1m 分时量能图";
+                        if (readoutEl) readoutEl.textContent = "点击左侧任意自选股加载 1 分钟分时详情";
+                    }
+                }
             } catch (err) {
+                btn.disabled = false;
                 showToast("删除失败", err.message, "down");
             }
         });

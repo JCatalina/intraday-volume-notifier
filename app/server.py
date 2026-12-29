@@ -204,6 +204,7 @@ def create_app(
         deleted = db.delete_watchlist_item(norm)
         if not deleted:
             raise HTTPException(status_code=404, detail="标的未在盯盘列表中")
+        mon.remove_watchlist_snapshot(norm)
         return {"status": "success", "code": norm}
 
     @app.get("/api/stock/{code}/minute", tags=["watchlist"])

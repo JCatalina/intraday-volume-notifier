@@ -301,30 +301,49 @@ class MonitorService:
                 self._pulse_snapshot = snap
         return snap
 
-    def get_watchlist_snapshots(self) -> List[Dict[str, Any]]:
+    def remove_watchlist_snapshot(self, code: str) -> None:
         with self._state_lock:
             if self._watchlist_snapshots:
-                return list(self._watchlist_snapshots)
-        # 冷启动尚未完成首轮扫描时直接返回静态配置行，秒开不卡顿
-        return [
-            {
-                **x,
-                "price": None,
-                "change_pct": None,
-                "amount_yi": None,
-                "turnover": None,
-                "projected_daily_ratio": None,
-                "latest_1m_ratio": None,
-                "latest_1m_amount_wan": None,
-                "vwap": None,
-                "vwap_bias_pct": None,
-                "spike_count_today": 0,
-                "price_alert": "normal" if x.get("enabled") else "paused",
-                "active_alerts": [],
-                "has_anomaly": False,
-            }
-            for x in self.storage.list_watchlist()
-        ]
+                self._watchlist_snapshots = [x for x in self._watchlist_snapshots if x.get("code") != code]
+
+    def get_watchlist_snapshots(self) -> List[Dict[str, Any]]:
+        rows = self.storage.list_watchlist()
+        with self._state_lock:
+            cached_map = {x["code"]: x for x in self._watchlist_snapshots if isinstance(x, dict) and x.get("code")}
+
+        out: List[Dict[str, Any]] = []
+        for x in rows:
+            cached = cached_map.get(x["code"])
+            if cached:
+                merged = {**cached, **x}
+                # 保留已解析到的实时名称（若 SQLite 中仍为空或等于代码）
+                if (not x.get("name") or x.get("name") == x["code"]) and cached.get("name"):
+                    merged["name"] = cached["name"]
+                if not x.get("enabled"):
+                    merged["price_alert"] = "paused"
+                    merged["active_alerts"] = []
+                    merged["has_anomaly"] = False
+                elif merged.get("price_alert") == "paused":
+                    merged["price_alert"] = "normal"
+                out.append(merged)
+            else:
+                out.append({
+                    **x,
+                    "price": None,
+                    "change_pct": None,
+                    "amount_yi": None,
+                    "turnover": None,
+                    "projected_daily_ratio": None,
+                    "latest_1m_ratio": None,
+                    "latest_1m_amount_wan": None,
+                    "vwap": None,
+                    "vwap_bias_pct": None,
+                    "spike_count_today": 0,
+                    "price_alert": "normal" if x.get("enabled") else "paused",
+                    "active_alerts": [],
+                    "has_anomaly": False,
+                })
+        return out
 
     def get_radar_snapshot(self) -> Dict[str, Any]:
         with self._state_lock:

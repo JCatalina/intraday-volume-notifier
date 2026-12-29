@@ -190,12 +190,28 @@ class TestStorageAndApi(unittest.TestCase):
             self.assertEqual(r_ov.status_code, 200)
             self.assertGreaterEqual(len(r_ov.json()["data"]["recent_events"]), 1)
 
-            # 添加 & 删除自选
+            # 添加、暂停/恢复 & 删除自选（必须在 scan 之后验证不会返回陈旧快照）
             r_add = client.post("/api/watchlist", json={"code": "000001", "group_name": "银行", "defense_price": 10.5})
             self.assertEqual(r_add.status_code, 200)
             self.assertEqual(r_add.json()["data"]["code"], "000001")
-            r_del = client.delete("/api/watchlist/000001")
+            wl_after_add = client.get("/api/watchlist").json()["data"]
+            self.assertIn("000001", [x["code"] for x in wl_after_add])
+
+            r_pause = client.post("/api/watchlist", json={"code": "300750", "enabled": False})
+            self.assertEqual(r_pause.status_code, 200)
+            wl_after_pause = {x["code"]: x for x in client.get("/api/watchlist").json()["data"]}
+            self.assertFalse(wl_after_pause["300750"]["enabled"])
+            self.assertEqual(wl_after_pause["300750"]["price_alert"], "paused")
+
+            r_del = client.delete("/api/watchlist/300750")
             self.assertEqual(r_del.status_code, 200)
+            wl_after_del = client.get("/api/watchlist").json()["data"]
+            self.assertNotIn("300750", [x["code"] for x in wl_after_del])
+
+            r_del2 = client.delete("/api/watchlist/000001")
+            self.assertEqual(r_del2.status_code, 200)
+            wl_after_del2 = client.get("/api/watchlist").json()["data"]
+            self.assertNotIn("000001", [x["code"] for x in wl_after_del2])
 
             # 个股 1m 分时详情
             r_min = client.get("/api/stock/300750/minute")
