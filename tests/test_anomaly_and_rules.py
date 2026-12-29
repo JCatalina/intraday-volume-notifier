@@ -242,9 +242,97 @@ class TestAnomalyEngineRules(unittest.TestCase):
         items, events = evaluate_active_radar(quotes, dict(DEFAULT_RULES), now_dt=datetime(2026, 5, 18, 10, 25, 0))
         self.assertEqual(items[0]["code"], "300308")
         self.assertTrue(items[0]["is_hit"])
-        self.assertEqual(items[0]["tag"], "放量进攻")
+        self.assertEqual(items[0]["tag"], "累计高量强")
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["scope"], "radar")
+
+    def test_confirm_radar_filters_stale_000837_and_sealed_002212_allows_300308(self):
+        from app.anomaly_engine import confirm_radar_recent_activity
+
+        rules = dict(DEFAULT_RULES)
+
+        # 1) 还原 000837 秦川机床 10:28：早盘大涨累计量比 5.51x，但当下缩量横盘/微跌 -> 必须过滤
+        m_000837 = _build_minute_bars(
+            vols=[1000, 1000, 1000, 1000, 1000, 1000, 260, 240, 630, 520],
+            prices=[15.56, 15.52, 15.57, 15.56, 15.57, 15.59, 15.53, 15.48, 15.48, 15.45],
+            prev_close=14.62,
+        )
+        cand_000837 = {
+            "event_key": "radar:000837:radar_volume_surge:up",
+            "symbol": "000837",
+            "name": "秦川机床",
+            "scope": "radar",
+            "rule_type": "radar_volume_surge",
+            "direction": "up",
+            "price": 15.45,
+            "change_pct": 5.34,
+            "vol_ratio": 5.51,
+            "metrics": {"daily_cum_vol_ratio": 5.51, "amount_yi": 23.99},
+        }
+        self.assertIsNone(confirm_radar_recent_activity(cand_000837, m_000837, rules))
+
+        # 2) 还原 002212 天融信 10:31：10点前已涨停封板，即使单分钟量比 10.05x 但价格 0.00% 无波动 -> 必须过滤
+        m_002212 = _build_minute_bars(
+            vols=[500, 100, 100, 100, 100, 100, 100, 100, 100, 1005],
+            prices=[10.25] * 10,
+            prev_close=9.32,
+        )
+        cand_002212 = {
+            "event_key": "radar:002212:radar_volume_surge:up",
+            "symbol": "002212",
+            "name": "天融信",
+            "scope": "radar",
+            "rule_type": "radar_volume_surge",
+            "direction": "up",
+            "price": 10.25,
+            "change_pct": 9.98,
+            "vol_ratio": 5.77,
+            "metrics": {"daily_cum_vol_ratio": 5.77, "amount_yi": 21.97},
+        }
+        self.assertIsNone(confirm_radar_recent_activity(cand_002212, m_002212, rules))
+
+        # 3) 还原 300308 中际旭创 10:29：最新 1m 放量 3.73x 且涨 +0.45% -> 必须精准通过并展示实时量比
+        m_300308 = _build_minute_bars(
+            vols=[80, 80, 80, 80, 80, 80, 80, 200, 180, 390],
+            prices=[378.0, 378.1, 379.0, 378.9, 378.5, 378.0, 377.8, 381.26, 381.17, 382.90],
+            prev_close=369.0,
+        )
+        cand_300308 = {
+            "event_key": "radar:300308:radar_volume_surge:up",
+            "symbol": "300308",
+            "name": "中际旭创",
+            "scope": "radar",
+            "rule_type": "radar_volume_surge",
+            "direction": "up",
+            "price": 382.90,
+            "change_pct": 3.76,
+            "vol_ratio": 2.95,
+            "metrics": {"daily_cum_vol_ratio": 2.95, "amount_yi": 45.0},
+        }
+        confirmed = confirm_radar_recent_activity(cand_300308, m_300308, rules)
+        self.assertIsNotNone(confirmed)
+        self.assertEqual(confirmed["direction"], "up")
+        self.assertIn("1m 放量拉升", confirmed["title"])
+        self.assertIn("日内累计量比 2.95x", confirmed["summary"])
+
+        # 4) 分时缺失时不盲推雷达告警
+        self.assertIsNone(confirm_radar_recent_activity(cand_300308, None, rules))
+
+    def test_daily_projected_surge_uses_daily_tier_key(self):
+        quote = {
+            "code": "300308", "name": "中际旭创", "price": 380.0, "prev_close": 370.0,
+            "change_pct": 2.7, "volume_shares": 2_000_000.0, "amount_yi": 7.6,
+            "trade_date": "2026-12-29", "quote_time": "10:30:00",
+        }
+        watch = {"code": "300308", "name": "中际旭创", "enabled": True}
+        _, events = detect_stock_anomalies(
+            watch, quote, None, prev_5d_avg_shares=2_000_000.0,
+            rules=dict(DEFAULT_RULES), now_dt=datetime(2026, 12, 29, 10, 30, 0),
+        )
+        daily_evs = [e for e in events if e["rule_type"] == "daily_projected_surge"]
+        self.assertEqual(len(daily_evs), 1)
+        self.assertEqual(daily_evs[0]["event_key"], "stock:300308:daily_projected_surge:2026-12-29:t2")
+        self.assertIn("日内累积折算放量", daily_evs[0]["title"])
 
 
 if __name__ == "__main__":

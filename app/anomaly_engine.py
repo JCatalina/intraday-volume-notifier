@@ -242,7 +242,7 @@ def detect_stock_anomalies(
                     "metrics": {"vwap": cur_b["vwap"], "vol_ratio_1m": vr1},
                 })
 
-    # 规则 D: 去 U 型全日折算倍量放量（排除开盘前 5 分钟不稳定期）
+    # 规则 D: 去 U 型全日折算倍量放量（排除开盘前 5 分钟不稳定期；按交易日+整数倍阶梯去重，防盘中横盘反复重报）
     if (
         rules.get("daily_surge_enabled", True)
         and projected_daily_ratio is not None
@@ -253,9 +253,10 @@ def detect_stock_anomalies(
         chg_v = float(change_pct or 0.0)
         direction = "up" if chg_v >= 0.5 else ("down" if chg_v <= -0.5 else "neutral")
         sev = "critical" if projected_daily_ratio >= daily_thr * 1.5 else "warn"
+        tier = int(min(10, max(1, projected_daily_ratio)))
         mode_txt = f"去U折算(进度{int(prog['progress'] * 100)}%)" if prog["is_intraday"] else "收盘实量"
         events.append({
-            "event_key": f"stock:{code}:daily_projected_surge:{direction}",
+            "event_key": f"stock:{code}:daily_projected_surge:{trade_date}:t{tier}",
             "trade_date": trade_date,
             "event_time": latest_time,
             "scope": "stock",
@@ -264,12 +265,12 @@ def detect_stock_anomalies(
             "rule_type": "daily_projected_surge",
             "direction": direction,
             "severity": sev,
-            "title": f"{name}({code}) 日内折算放量 {projected_daily_ratio:.2f}x",
+            "title": f"{name}({code}) 日内累积折算放量 {projected_daily_ratio:.2f}x",
             "summary": (
-                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x，"
+                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（按阶梯 {tier}x+ 首次提示，非单分钟异动），"
                 f"当前成交额 {amount_yi:.2f} 亿，涨跌幅 {chg_v:+.2f}%"
                 if amount_yi is not None else
-                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x，涨跌幅 {chg_v:+.2f}%"
+                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（按阶梯 {tier}x+ 首次提示，非单分钟异动），涨跌幅 {chg_v:+.2f}%"
             ),
             "price": price,
             "change_pct": change_pct,
@@ -279,6 +280,7 @@ def detect_stock_anomalies(
                 "projected_daily_ratio": projected_daily_ratio,
                 "intraday_progress": prog["progress"],
                 "amount_yi": amount_yi,
+                "tier": tier,
             },
         })
 
@@ -379,11 +381,11 @@ def evaluate_active_radar(
 
         is_hit = bool(vr is not None and vr >= min_ratio and amt_yi >= min_amt_yi)
         if chg >= 1.5 and is_hit:
-            tag, tone = "放量进攻", "up"
+            tag, tone = "累计高量强", "up"
         elif chg <= -1.5 and is_hit:
-            tag, tone = "放量下杀", "down"
+            tag, tone = "累计高量弱", "down"
         elif is_hit:
-            tag, tone = "放量分歧", "warn"
+            tag, tone = "累计高量分歧", "warn"
         else:
             tag, tone = "常规活跃", "neutral"
 
@@ -418,13 +420,133 @@ def evaluate_active_radar(
                 "direction": direction,
                 "severity": "warn",
                 "title": f"[活跃雷达] {q['name']}({q['code']}) {tag} {vr:.2f}x",
-                "summary": f"全市场活跃前列突发量比 {vr:.2f}x，成交 {amt_yi:.2f} 亿，涨跌 {chg:+.2f}%，振幅 {amp:.2f}%",
+                "summary": f"全市场活跃前列累计量比 {vr:.2f}x，成交 {amt_yi:.2f} 亿，日内涨跌 {chg:+.2f}%，振幅 {amp:.2f}%",
                 "price": q["price"],
                 "change_pct": chg,
                 "vol_ratio": vr,
                 "amount_wan": q.get("amount_wan"),
-                "metrics": {"amount_yi": amt_yi, "turnover": q.get("turnover"), "amplitude_pct": amp},
+                "metrics": {
+                    "daily_cum_vol_ratio": vr,
+                    "amount_yi": amt_yi,
+                    "turnover": q.get("turnover"),
+                    "amplitude_pct": amp,
+                },
             })
 
     items.sort(key=lambda x: (1 if x["is_hit"] else 0, float(x["vol_ratio"] or 0.0), float(x["amount_yi"] or 0.0)), reverse=True)
+    events.sort(key=lambda e: float(e.get("vol_ratio") or 0.0), reverse=True)
     return items, events
+
+
+def confirm_radar_recent_activity(
+    candidate_event: Dict[str, Any],
+    minute_data: Optional[Dict[str, Any]],
+    rules: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """
+    活跃雷达二次实量确认（根除“早盘冲高、盘中缩量横盘/回落却反复报放量进攻”的假警报）：
+    腾讯批量快照的 qq_vol_ratio 是「开盘至今累计量比」，必须再核验最近 1~3 分钟真实分时量价：
+    - 条件 A（当前 1m 放量异动）：最新 1m 量比 >= max(2.0, minute_spike_ratio * 0.75)、
+      成交额 >= minute_min_amount_wan 且单根涨跌 >= 0.15%；
+    - 条件 B（近 3m 急拉/急跌带量）：3m 涨跌 >= max(0.8%, rapid_move_pct * 0.6)、
+      3m 均量比 >= 1.6x 且 3m 累计成交额 >= minute_min_amount_wan。
+    满足任一条件才返回校准了实时方向与实时文案的告警；否则返回 None 静默过滤。
+    """
+    bars = (minute_data or {}).get("bars") or []
+    if len(bars) < 2:
+        return None
+
+    spike_thr = float(rules.get("minute_spike_ratio", 3.0))
+    confirm_1m_vr = max(2.0, round(spike_thr * 0.75, 2))
+    min_amt_wan = float(rules.get("minute_min_amount_wan", 300.0))
+    rapid_pct_thr = max(0.8, round(float(rules.get("rapid_move_pct", 1.5)) * 0.6, 2))
+
+    annotated = annotate_minute_series(bars, spike_ratio=confirm_1m_vr, min_amount_wan=min_amt_wan)
+    latest = annotated[-1]
+    vr1 = latest.get("vol_ratio_1m")
+    amt1 = float(latest.get("amount_wan") or 0.0)
+    bret = float(latest.get("bar_ret_pct") or 0.0)
+
+    cond_1m = bool(vr1 is not None and vr1 >= confirm_1m_vr and amt1 >= min_amt_wan and abs(bret) >= 0.15)
+
+    cond_3m = False
+    move_3m: Optional[float] = None
+    avg_vr3: Optional[float] = None
+    amt_3m = 0.0
+    if len(annotated) >= 4:
+        win3 = annotated[-3:]
+        ref_px = float(annotated[-4]["price"])
+        cur_px = float(win3[-1]["price"])
+        if ref_px > 0:
+            move_3m = round((cur_px / ref_px - 1.0) * 100.0, 2)
+        vrs = [float(x["vol_ratio_1m"]) for x in win3 if x.get("vol_ratio_1m") is not None]
+        avg_vr3 = round(statistics.fmean(vrs), 2) if vrs else None
+        amt_3m = round(sum(float(x.get("amount_wan") or 0.0) for x in win3), 1)
+        cond_3m = bool(
+            move_3m is not None
+            and abs(move_3m) >= rapid_pct_thr
+            and avg_vr3 is not None
+            and avg_vr3 >= 1.6
+            and amt_3m >= min_amt_wan
+        )
+
+    if not cond_1m and not cond_3m:
+        return None
+
+    # 方向严格以最近 1~3 分钟真实波动为准，不再被早盘累计涨跌幅误导
+    if cond_1m:
+        direction = "up" if bret > 0 else "down"
+        trigger_vr = float(vr1)  # type: ignore[arg-type]
+        trigger_amt_wan = amt1
+        mode_lbl = "1m 放量拉升" if direction == "up" else "1m 放量下杀"
+        realtime_desc = f"{latest['time']} 最新 1m 量比 {trigger_vr:.2f}x / 成交 {amt1:.0f} 万 / 1m 变动 {bret:+.2f}%"
+    else:
+        direction = "up" if (move_3m or 0.0) > 0 else "down"
+        trigger_vr = float(avg_vr3 or 0.0)
+        trigger_amt_wan = amt_3m
+        mode_lbl = "3m 急拉带量" if direction == "up" else "3m 急跌放量"
+        realtime_desc = f"近 3m 波动 {move_3m:+.2f}% / 均量比 {trigger_vr:.2f}x / 成交 {amt_3m:.0f} 万"
+
+    base_metrics = dict(candidate_event.get("metrics") or {})
+    cum_vr = base_metrics.get("daily_cum_vol_ratio", candidate_event.get("vol_ratio"))
+    day_chg = candidate_event.get("change_pct")
+    day_chg_txt = f"{float(day_chg):+.2f}%" if day_chg is not None else "--"
+    amt_yi = base_metrics.get("amount_yi")
+    amt_yi_txt = f"{float(amt_yi):.2f} 亿" if amt_yi is not None else "--"
+    vwap = latest.get("vwap")
+    px = latest.get("price") or candidate_event.get("price")
+    bias_txt = ""
+    if px and vwap and float(vwap) > 0:
+        bias_txt = f"，均价线乖离 {(float(px) / float(vwap) - 1.0) * 100.0:+.2f}%"
+
+    severity = "critical" if (trigger_vr >= confirm_1m_vr * 1.5 or (move_3m is not None and abs(move_3m) >= rapid_pct_thr * 1.8)) else "warn"
+    latest_time = f"{latest['time']}:00" if len(str(latest.get("time") or "")) == 5 else str(candidate_event.get("event_time") or "")
+    code = candidate_event["symbol"]
+    name = candidate_event["name"]
+
+    confirmed = dict(candidate_event)
+    confirmed.update({
+        "event_key": f"radar:{code}:radar_volume_surge:{direction}",
+        "event_time": latest_time,
+        "direction": direction,
+        "severity": severity,
+        "price": px,
+        "vol_ratio": round(trigger_vr, 2),
+        "amount_wan": round(trigger_amt_wan, 1),
+        "title": f"[活跃雷达] {name}({code}) {mode_lbl} {trigger_vr:.2f}x",
+        "summary": (
+            f"{realtime_desc}{bias_txt}｜"
+            f"背景：日内累计量比 {cum_vr}x / 成交 {amt_yi_txt} / 日内 {day_chg_txt}"
+        ),
+        "metrics": {
+            **base_metrics,
+            "confirmed_mode": "1m_spike" if cond_1m else "3m_rapid",
+            "minute_time": latest.get("time"),
+            "vol_ratio_1m": vr1,
+            "bar_ret_pct": bret,
+            "move_3m_pct": move_3m,
+            "avg_vol_ratio_3m": avg_vr3,
+            "amount_wan_trigger": round(trigger_amt_wan, 1),
+        },
+    })
+    return confirmed

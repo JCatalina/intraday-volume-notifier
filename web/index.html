@@ -316,7 +316,7 @@
                             <label class="field-check">
                                 <input type="checkbox" id="ruleRadarEnabled">
                                 <span class="field-check-text">活跃 TOP 60 雷达告警
-                                    <span class="help-tip" tabindex="0" data-tip="扫描全 A 股成交额前 60 的活跃股（排除 ST/退市/北交所）。开启后，雷达命中且量比 ≥ 门槛 × 1.25 的股票会推送提醒（每轮最多 5 条防刷屏）。" aria-label="活跃雷达开关说明">?</span>
+                                    <span class="help-tip" tabindex="0" data-tip="扫描全 A 股成交额前 60 的活跃股（排除 ST/退市/北交所）。触发通知前会自动再核验最近 1–3 分钟是否真实放量急动，彻底过滤「早盘冲高、当下缩量横盘/阴跌」的滞后假警报（每轮最多 5 条）。" aria-label="活跃雷达开关说明">?</span>
                                 </span>
                             </label>
                             <label class="field-check">

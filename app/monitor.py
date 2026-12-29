@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from app.anomaly_engine import detect_stock_anomalies, evaluate_active_radar
+from app.anomaly_engine import confirm_radar_recent_activity, detect_stock_anomalies, evaluate_active_radar
 from app.calendar_cn import get_market_session, now_cn, now_cn_aware
 from app.config import get_rss_mb, release_memory, settings
 from app.market_data import MarketDataAdapter, market_data
@@ -177,11 +177,30 @@ class MonitorService:
             with self._state_lock:
                 self._watchlist_snapshots = wl_snapshots
 
-            # 3) 活跃 TOP 60 放量雷达
+            # 3) 活跃 TOP 60 放量雷达（对未在冷却期内的候选做真实 1m/3m 二次确认，过滤早盘累计高量但当下缩量横盘/回落的假警报）
             radar_quotes = self.adapter.fetch_active_top60(ttl_sec=0.0 if force else 60.0)
             radar_items, radar_events = evaluate_active_radar(radar_quotes, rules, now_dt=cur_naive)
-            if rules.get("radar_enabled", True):
-                candidate_events.extend(radar_events[:5])  # 单轮最多 5 条雷达异动防刷屏
+            cooldown_min = int(rules.get("cooldown_minutes", 15))
+            if can_notify and rules.get("radar_enabled", True) and radar_events:
+                now_check_ts = time.time()
+                checked = 0
+                confirmed_count = 0
+                for cand in radar_events:
+                    if checked >= 8 or confirmed_count >= 5:
+                        break
+                    code = cand["symbol"]
+                    # 跳过已知在任一方向冷却期内的雷达标的，避免无谓 1m 请求
+                    if (
+                        self.storage.is_in_cooldown(f"radar:{code}:radar_volume_surge:up", cooldown_min, now_ts=now_check_ts)
+                        or self.storage.is_in_cooldown(f"radar:{code}:radar_volume_surge:down", cooldown_min, now_ts=now_check_ts)
+                    ):
+                        continue
+                    checked += 1
+                    m_data = self.adapter.fetch_minute_series(code, ttl_sec=0.0 if force else 18.0)
+                    confirmed = confirm_radar_recent_activity(cand, m_data, rules)
+                    if confirmed is not None:
+                        candidate_events.append(confirmed)
+                        confirmed_count += 1
             radar_snap = {
                 "updated_at": cur_naive.strftime("%Y-%m-%d %H:%M:%S"),
                 "total": len(radar_items),
@@ -195,7 +214,6 @@ class MonitorService:
 
             # 4) 冷却去重 + 落库 + 实时广播 + 外部通知
             emitted: List[Dict[str, Any]] = []
-            cooldown_min = int(rules.get("cooldown_minutes", 15))
             if can_notify:
                 now_ts = time.time()
                 for ev in candidate_events:
