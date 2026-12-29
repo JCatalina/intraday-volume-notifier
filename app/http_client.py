@@ -41,6 +41,7 @@ class HostGuard:
         ("money.finance.sina.com.cn", (3, 0.08)),
         ("vip.stock.finance.sina.com.cn", (2, 0.10)),
         ("hq.sinajs.cn", (4, 0.05)),
+        ("query1.finance.yahoo.com", (2, 0.08)),
     )
 
     def __init__(self, failure_threshold: int = 5, recovery_timeout: float = 30.0, window: int = 60) -> None:

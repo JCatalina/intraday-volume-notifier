@@ -7,7 +7,7 @@
     <meta name="description" content="专为 1 vCPU / 512 MiB 轻量化环境打造的 A 股分时成交量异动监测与多通道实时通知系统。">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpolyline points='27 16 22 16 19 25 13 7 10 16 5 16' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/static/styles/tokens.css?v=1.0.0">
-    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.4">
+    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.5">
 </head>
 <body>
     <header class="app-header">
@@ -55,6 +55,20 @@
         <section class="view-panel active" id="view-live" aria-label="实时异动总览">
             <div class="live-grid">
                 <div class="stack">
+                    <div class="card global-card" id="globalSentimentCard">
+                        <div class="global-header">
+                            <div class="global-summary-wrap">
+                                <span class="global-summary-text" id="globalSummaryLine">外围风向：正在加载纳指期 / VIX / 韩国KOSPI / 恒生科技…</span>
+                                <span class="pulse-verdict-tag tone-neutral" id="globalMoodBadge" style="margin:0;">待更新</span>
+                            </div>
+                            <div class="global-actions">
+                                <span class="card-subtitle mono" id="globalMetaSubtitle">白天时段分时异动</span>
+                                <button type="button" class="btn btn-sm" id="btnRefreshGlobal">刷新外围</button>
+                            </div>
+                        </div>
+                        <div class="global-grid" id="globalOverviewGrid"></div>
+                    </div>
+
                     <div class="card">
                         <div class="card-header">
                             <div>
@@ -95,6 +109,7 @@
                         <select class="select-input" id="filterScope" aria-label="来源筛选">
                             <option value="all">全部来源</option>
                             <option value="index">五指数 5m</option>
+                            <option value="global">外围风向</option>
                             <option value="stock">自选盯盘</option>
                             <option value="radar">活跃雷达</option>
                         </select>
@@ -351,6 +366,28 @@
                             </div>
                         </div>
 
+                        <div class="rule-section-title">4. 外围风向白天时段异动监测</div>
+                        <label class="field-check">
+                            <input type="checkbox" id="ruleGlobalEnabled">
+                            <span class="field-check-text">启用外围风向异动通知
+                                <span class="help-tip" tabindex="0" data-tip="监控纳指期货、VIX恐慌指数、韩国KOSPI与恒生科技。无实时量能的标的（如VIX、恒生科技）自动降级为仅监测 5m/15m 价格急拉/下杀，且 VIX 上涨按恐慌升温（偏空）反向标定。" aria-label="外围风向开关说明">?</span>
+                            </span>
+                        </label>
+                        <div class="form-grid">
+                            <div class="field">
+                                <label for="ruleGlobalMovePct">外围股指/期货 5m 异动门槛 (%)
+                                    <span class="help-tip" tabindex="0" data-tip="纳指期货、韩国KOSPI、恒生科技的单根 5m 价格变动绝对值门槛（15m 累计按此值 1.8 倍自动判定）。建议 0.35–0.80%。" aria-label="外围股指期货门槛说明">?</span>
+                                </label>
+                                <input type="number" step="any" min="0.1" max="5" class="text-input mono" id="ruleGlobalMovePct">
+                            </div>
+                            <div class="field">
+                                <label for="ruleGlobalVixMovePct">VIX 5m 异动门槛 (%)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="VIX 恐慌指数弹性较大，单独设置 5m 价格变动门槛（如 3.0 表示 5m 涨 ≥ +3% 报恐慌升温，跌 ≤ -3% 报恐慌回落；15m 累计按 1.8 倍判定）。建议 2.5–6.0%。" aria-label="VIX异动门槛说明">?</span>
+                                </label>
+                                <input type="number" step="any" min="0.5" max="20" class="text-input mono" id="ruleGlobalVixMovePct">
+                            </div>
+                        </div>
+
                         <div style="margin-top:16px;display:flex;gap:10px;align-items:center;">
                             <button type="submit" class="btn btn-primary">保存规则</button>
                             <span class="card-subtitle" id="rulesSaveHint"></span>
@@ -431,6 +468,6 @@
 
     <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-    <script type="module" src="/static/js/app.js?v=1.0.5"></script>
+    <script type="module" src="/static/js/app.js?v=1.0.7"></script>
 </body>
 </html>

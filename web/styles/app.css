@@ -914,3 +914,139 @@
     .form-grid, .health-grid { grid-template-columns: 1fr; }
     .nav-tabs { width: 100%; overflow-x: auto; }
 }
+
+/* 外围风向小卡片（白天时段：纳指期货 / VIX / 韩国KOSPI / 恒生科技） */
+.global-card {
+    padding: 12px 16px;
+}
+
+.global-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.global-summary-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.global-summary-text {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.4;
+}
+
+.global-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.global-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.global-item {
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    border-radius: var(--radius-md);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.global-item:hover {
+    background: var(--bg-surface);
+    border-color: var(--border-strong);
+}
+
+.global-item.is-alert-up {
+    border-color: var(--up-border);
+    background: var(--up-soft);
+}
+
+.global-item.is-alert-down {
+    border-color: var(--down-border);
+    background: var(--down-soft);
+}
+
+.global-item-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px;
+}
+
+.global-item-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+}
+
+.global-item-pct {
+    font-size: 12.5px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.global-item-mid {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.global-item-price {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.global-spark {
+    width: 68px;
+    height: 22px;
+    flex-shrink: 0;
+}
+
+.global-item-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+}
+
+.global-sig-pill {
+    display: inline-block;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--bg-muted);
+    color: var(--text-secondary);
+}
+
+.global-sig-pill.tone-bull { background: var(--up-soft); color: var(--up); }
+.global-sig-pill.tone-bear { background: var(--down-soft); color: var(--down); }
+
+@media (max-width: 960px) {
+    .global-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}

@@ -65,6 +65,9 @@ DEFAULT_RULES: Dict[str, Any] = {
     "cooldown_minutes": 15,
     "quiet_non_trading": True,
     "poll_interval_sec": 25,
+    "global_enabled": True,
+    "global_move_pct": 0.45,
+    "global_vix_move_pct": 3.0,
 }
 
 SUPPORTED_CHANNEL_TYPES = (
@@ -443,6 +446,9 @@ class Storage:
             "cooldown_minutes": (int, 1, 240),
             "quiet_non_trading": (bool, None, None),
             "poll_interval_sec": (int, 10, 300),
+            "global_enabled": (bool, None, None),
+            "global_move_pct": (float, 0.1, 5.0),
+            "global_vix_move_pct": (float, 0.5, 20.0),
         }
         for k, (typ, lo, hi) in bounds.items():
             if k not in patch or patch[k] is None:
