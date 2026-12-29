@@ -1,13 +1,14 @@
 /**
  * 分时通知系统前端主逻辑（原生 ES6，零构建，极低内存与请求数）
  */
-import { renderMinuteChart, renderPulseChart } from "./charts.js?v=1.0.3";
+import { renderMinuteChart, renderPulseChart } from "./charts.js?v=1.0.4";
 
 const state = {
     activeView: "live",
     selectedPulseSym: "sh000001",
     selectedStockCode: null,
     pulseData: null,
+    breadthData: null,
     globalData: null,
     watchlist: [],
     radar: { items: [], hit_count: 0 },
@@ -173,7 +174,7 @@ function renderGlobalSection() {
     if (!grid) return;
 
     if (!data || !Array.isArray(data.items) || !data.items.length) {
-        if (lineEl) lineEl.textContent = "外围风向：纳指期 -- · VIX -- · 韩国KOSPI -- · 恒生科技 --";
+        if (lineEl) lineEl.textContent = "外围风向：纳指期 -- · 富时A50 -- · VIX -- · 离岸RMB -- · 韩国KOSPI -- · 恒生科技 --";
         if (moodEl) {
             moodEl.textContent = "待采集";
             moodEl.className = "pulse-verdict-tag tone-neutral";
@@ -202,9 +203,9 @@ function renderGlobalSection() {
             const pctCls = chg == null ? "muted" : (isVix ? (chg <= 0 ? "down" : "up") : (chg >= 0 ? "up" : "down"));
             const strokeHex = chg == null ? "#94a3b8" : (isVix ? (chg >= 0 ? "#dc2626" : "#16a34a") : (chg >= 0 ? "#dc2626" : "#16a34a"));
             const sig = it.signal || {};
-            const isAlert = ["surge_up", "surge_down", "vix_spike", "vix_cool"].includes(sig.code);
+            const isAlert = ["surge_up", "surge_down", "vix_spike", "vix_cool", "fx_weaken", "fx_strengthen"].includes(sig.code);
             const alertCls = isAlert ? (sig.tone === "bull" ? "is-alert-up" : "is-alert-down") : "";
-            const pxTxt = it.price != null ? fmtNum(it.price, 2) : "—";
+            const pxTxt = it.price != null ? fmtNum(it.price, Number(it.decimals || 2)) : "—";
             const moveTxt = it.bar_ret_pct || it.move_15m_pct
                 ? `5m ${fmtPct(it.bar_ret_pct)} · 15m ${fmtPct(it.move_15m_pct)}`
                 : (it.quote_time ? `${it.quote_time.slice(0, 5)} 快照` : "—");
@@ -232,6 +233,34 @@ function renderGlobalSection() {
 // ---------------------------------------------------------------------------
 // 视图 1：五指数 5m 去 U 脉搏
 // ---------------------------------------------------------------------------
+function renderBreadthBar() {
+    const el = document.getElementById("breadthBar");
+    if (!el) return;
+    const b = state.breadthData;
+    if (!b || !b.total) {
+        el.style.display = "none";
+        return;
+    }
+    const tot = Math.max(1, Number(b.total));
+    const upW = ((Number(b.up || 0) / tot) * 100).toFixed(1);
+    const flatW = ((Number(b.flat || 0) / tot) * 100).toFixed(1);
+    const downW = ((Number(b.down || 0) / tot) * 100).toFixed(1);
+    const limTxt = (b.limit_up != null && b.limit_down != null)
+        ? ` · 涨停 <b class="up">${b.limit_up}</b> / 跌停 <b class="down">${b.limit_down}</b>`
+        : "";
+    el.style.display = "flex";
+    el.innerHTML = `
+        <div class="breadth-meta mono">
+            <span>全A宽度：<b class="up">涨 ${b.up}</b> · 平 ${b.flat} · <b class="down">跌 ${b.down}</b>（上涨占比 ${fmtNum(b.up_ratio_pct, 1)}%）${limTxt}</span>
+            <span class="muted">${esc(b.updated_at || "")}</span>
+        </div>
+        <div class="breadth-track" aria-label="全市场涨跌家数比例条">
+            <div class="breadth-up" style="width:${upW}%"></div>
+            <div class="breadth-flat" style="width:${flatW}%"></div>
+            <div class="breadth-down" style="width:${downW}%"></div>
+        </div>`;
+}
+
 function renderPulseSection() {
     const data = state.pulseData;
     const grid = document.getElementById("pulseOverviewGrid");
@@ -342,15 +371,42 @@ function renderEventsFeed() {
     }
 
     const sevMap = { critical: "强异动", warn: "关注", info: "常规" };
+    const watchSet = new Set(state.watchlist.map((w) => w.code));
     feed.innerHTML = filtered
         .map((ev) => {
             const isStock = ev.scope === "stock" || ev.scope === "radar";
+            const isSixDigit = /^\d{6}$/.test(String(ev.symbol || ""));
             const titleNode = isStock
                 ? `<button type="button" class="event-title-btn" data-jump-code="${esc(ev.symbol)}">${esc(ev.title)}</button>`
                 : `<span class="event-title">${esc(ev.title)}</span>`;
             const chTags = (ev.notified_channels || [])
                 .map((c) => `<span class="channel-tag">已推 ${esc(c)}</span>`)
                 .join(" ");
+
+            const outcomes = (ev.metrics && ev.metrics.outcomes) || {};
+            const outPills = [
+                ["ret_5m", "+5m"],
+                ["ret_15m", "+15m"],
+                ["ret_30m", "+30m"],
+            ]
+                .filter(([k]) => outcomes[k] !== undefined && outcomes[k] !== null)
+                .map(([k, lbl]) => {
+                    const v = Number(outcomes[k]);
+                    const cls = v > 0 ? "up" : v < 0 ? "down" : "";
+                    return `<span class="outcome-pill ${cls} mono">${lbl} ${fmtPct(v)}</span>`;
+                })
+                .join("");
+            const outcomeRow = outPills ? `<div class="outcome-tags">${outPills}</div>` : "";
+
+            const quickBtns = [];
+            if (isSixDigit && !watchSet.has(ev.symbol)) {
+                quickBtns.push(`<button type="button" class="btn btn-soft btn-xs" data-ev-watch="${esc(ev.symbol)}" data-ev-name="${esc(ev.name || "")}">+ 盯盘</button>`);
+            }
+            if (ev.scope !== "digest" && ev.symbol) {
+                quickBtns.push(`<button type="button" class="btn btn-xs" data-ev-mute="${esc(ev.symbol)}">静音1h</button>`);
+            }
+            const quickHtml = quickBtns.length ? `<span class="event-quick-actions">${quickBtns.join("")}</span>` : "";
+
             return `
                 <article class="event-item dir-${esc(ev.direction || "neutral")}">
                     <div class="event-top">
@@ -361,9 +417,10 @@ function renderEventsFeed() {
                         <span class="mono muted">${esc(ev.event_time || "")}</span>
                     </div>
                     <p class="event-summary">${esc(ev.summary || "")}</p>
+                    ${outcomeRow}
                     <div class="event-foot mono">
                         <span>${esc(ev.trade_date || "")} · 现价 ${fmtNum(ev.price)} (${fmtPct(ev.change_pct)}) · 量比 ${fmtRatio(ev.vol_ratio)}</span>
-                        <span>${chTags}</span>
+                        <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">${chTags}${quickHtml}</span>
                     </div>
                 </article>`;
         })
@@ -374,6 +431,43 @@ function renderEventsFeed() {
             const code = btn.dataset.jumpCode;
             switchView("watchlist");
             loadStockMinute(code);
+        });
+    });
+
+    feed.querySelectorAll("[data-ev-watch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+                await apiJson("/api/watchlist", {
+                    method: "POST",
+                    body: JSON.stringify({ code: btn.dataset.evWatch, name: btn.dataset.evName || undefined, group_name: "异动捕获" }),
+                });
+                showToast("已加入盯盘", `${btn.dataset.evName || btn.dataset.evWatch}(${btn.dataset.evWatch}) 已加入自选监控`, "up");
+                await refreshWatchlist();
+                renderEventsFeed();
+                renderRadarTable();
+            } catch (err) {
+                btn.disabled = false;
+                showToast("添加失败", err.message, "down");
+            }
+        });
+    });
+
+    feed.querySelectorAll("[data-ev-mute]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            const sym = btn.dataset.evMute;
+            try {
+                const res = await apiJson("/api/alerts/mute", {
+                    method: "POST",
+                    body: JSON.stringify({ symbol: sym, minutes: 60 }),
+                });
+                showToast("已静音 1 小时", `${sym} 至 ${res.data?.until_time || ""} 前不再触发新告警`, "neutral");
+                btn.textContent = "已静音";
+            } catch (err) {
+                btn.disabled = false;
+                showToast("静音失败", err.message, "down");
+            }
         });
     });
 }
@@ -609,6 +703,8 @@ function fillRulesForm(r) {
     setCheck("ruleGlobalEnabled", r.global_enabled ?? true);
     setVal("ruleGlobalMovePct", r.global_move_pct ?? 0.45);
     setVal("ruleGlobalVixMovePct", r.global_vix_move_pct ?? 3.0);
+    setCheck("ruleDigestEnabled", r.digest_enabled ?? true);
+    setCheck("ruleMergeAlerts", r.merge_same_symbol_alerts ?? true);
 }
 
 function renderChannelsList() {
@@ -741,12 +837,14 @@ async function refreshOverview() {
         const d = res.data || {};
         updateSessionStatus(d.session, d.monitor?.rss_mb, d.monitor);
         state.pulseData = d.pulse;
+        state.breadthData = d.breadth || null;
         state.globalData = d.global;
         state.watchlist = d.watchlist || [];
         state.radar = d.radar || { items: [] };
         state.events = d.recent_events || [];
         state.rules = d.rules || {};
         renderGlobalSection();
+        renderBreadthBar();
         renderPulseSection();
         renderEventsFeed();
         renderWatchlistTable();
@@ -961,6 +1059,21 @@ function bindEvents() {
             showToast("演练失败", err.message, "down");
         }
     };
+    document.getElementById("btnSendDigest")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+            const res = await apiJson("/api/digest/send", {
+                method: "POST",
+                body: JSON.stringify({ dispatch_external: true }),
+            });
+            handleIncomingAlert(res.data);
+        } catch (err) {
+            showToast("简报生成失败", err.message, "down");
+        } finally {
+            btn.disabled = false;
+        }
+    });
     document.getElementById("btnSimulateUp")?.addEventListener("click", () => triggerSim("up"));
     document.getElementById("btnSimulateDown")?.addEventListener("click", () => triggerSim("down"));
 
@@ -1077,6 +1190,8 @@ function bindEvents() {
                     global_enabled: chk("ruleGlobalEnabled"),
                     global_move_pct: num("ruleGlobalMovePct"),
                     global_vix_move_pct: num("ruleGlobalVixMovePct"),
+                    digest_enabled: chk("ruleDigestEnabled"),
+                    merge_same_symbol_alerts: chk("ruleMergeAlerts"),
                 }),
             });
             state.rules = res.data;
