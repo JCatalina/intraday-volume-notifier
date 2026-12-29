@@ -66,4 +66,38 @@ for (const [, text] of tipMatches) {
     assert(text.length >= 16, `Tooltip text too short: ${text}`);
 }
 
-console.log(`Frontend contract checks passed! (${new Set(jsGetById).size} DOM IDs, ${tipMatches.length} hover tips verified, zero CDN, zero hype wording)`);
+// 8. 校验所有 <input type="number"> 不会触发 HTML5 步长错位（如 min=10 step=50 拒收 300）
+const defaultRules = {
+    ruleIndexRatio: 1.5,
+    ruleIndexMinRet: 0.15,
+    ruleMinRatio: 3.0,
+    ruleMinAmtWan: 300.0,
+    ruleRapidPct: 1.5,
+    ruleRapidVol: 1.8,
+    ruleDailyRatio: 2.0,
+    ruleVwapRatio: 2.0,
+    ruleRadarRatio: 2.2,
+    ruleRadarAmtYi: 3.0,
+    ruleCooldown: 15,
+    rulePollSec: 25,
+};
+for (const m of html.matchAll(/<input\b[^>]*type="number"[^>]*>/g)) {
+    const tag = m[0];
+    const id = (tag.match(/\bid="([^"]+)"/) || [])[1];
+    const stepAttr = (tag.match(/\bstep="([^"]+)"/) || [])[1];
+    const minAttr = (tag.match(/\bmin="([^"]+)"/) || [])[1];
+    const maxAttr = (tag.match(/\bmax="([^"]+)"/) || [])[1];
+    if (id && id in defaultRules) {
+        const val = defaultRules[id];
+        if (minAttr !== undefined) assert(val >= Number(minAttr), `${id} default ${val} < min ${minAttr}`);
+        if (maxAttr !== undefined) assert(val <= Number(maxAttr), `${id} default ${val} > max ${maxAttr}`);
+        if (stepAttr && stepAttr !== "any") {
+            const step = Number(stepAttr);
+            const base = minAttr !== undefined ? Number(minAttr) : 0;
+            const rem = Math.abs((val - base) / step - Math.round((val - base) / step));
+            assert(rem < 1e-6, `${id} default ${val} violates HTML5 min=${base} step=${step}`);
+        }
+    }
+}
+
+console.log(`Frontend contract checks passed! (${new Set(jsGetById).size} DOM IDs, ${tipMatches.length} hover tips, all number input steps verified, zero CDN, zero hype wording)`);

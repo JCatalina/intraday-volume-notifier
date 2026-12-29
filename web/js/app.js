@@ -937,9 +937,15 @@ function bindEvents() {
     rulesForm?.addEventListener("submit", async (e) => {
         e.preventDefault();
         const hint = document.getElementById("rulesSaveHint");
-        const num = (id) => Number(document.getElementById(id).value);
-        const chk = (id) => !!document.getElementById(id).checked;
         try {
+            const num = (id) => {
+                const raw = document.getElementById(id).value.trim();
+                if (!raw) throw new Error("存在未填写的数值参数，请检查后再保存");
+                const v = Number(raw);
+                if (!Number.isFinite(v)) throw new Error("存在无效数值，请输入合法数字");
+                return v;
+            };
+            const chk = (id) => !!document.getElementById(id).checked;
             const res = await apiJson("/api/rules", {
                 method: "PUT",
                 body: JSON.stringify({
