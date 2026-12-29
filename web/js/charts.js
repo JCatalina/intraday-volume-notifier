@@ -183,6 +183,7 @@ export function renderPulseChart(canvas, item, onHoverBar) {
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
         for (let i = 0; i < n; i += labelStep) {
+            if (n > 1 && i > 0 && i >= n - Math.max(1, Math.ceil(labelStep * 0.6))) continue;
             ctx.fillText(bars[i].time, xOf(i), botTop + botH + 6);
         }
         if (n > 1) {
@@ -386,6 +387,7 @@ export function renderMinuteChart(canvas, payload, onHoverBar) {
         const labelStep = Math.max(1, Math.ceil(n / 6));
         ctx.textAlign = "center";
         for (let i = 0; i < n; i += labelStep) {
+            if (n > 1 && i > 0 && i >= n - Math.max(1, Math.ceil(labelStep * 0.6))) continue;
             ctx.fillText(bars[i].time, xOf(i), botTop + botH + 6);
         }
         if (n > 1) ctx.fillText(bars[n - 1].time, xOf(n - 1), botTop + botH + 6);

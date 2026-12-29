@@ -132,6 +132,150 @@ def build_channel_request(channel: Dict[str, Any], event: Dict[str, Any], ts: in
     return target, payload, headers
 
 
+def validate_channel_target(channel_type: str, target: str, secret: str = "", extra: Dict[str, Any] | None = None) -> None:
+    """
+    严格校验通知通道类型与目标地址/格式是否匹配，防止选错机器人类型（如钉钉 URL 配成飞书）。
+    不合法时抛出 ValueError（中文清晰提示）。
+    """
+    ctype = str(channel_type or "").strip().lower()
+    tgt = str(target or "").strip()
+    sec = str(secret or "").strip()
+    ext = extra if isinstance(extra, dict) else {}
+    if not tgt:
+        raise ValueError("通知目标地址 / Token 不能为空")
+
+    parsed = urllib.parse.urlparse(tgt)
+    host = (parsed.hostname or "").lower()
+    is_http = parsed.scheme in ("http", "https") and bool(host)
+
+    # 识别已知机器人域名，拦截明显张冠李戴
+    known_owner: str | None = None
+    if host.endswith(("feishu.cn", "larksuite.com")):
+        known_owner = "feishu"
+    elif host.endswith("dingtalk.com"):
+        known_owner = "dingtalk"
+    elif host.endswith("qyapi.weixin.qq.com"):
+        known_owner = "wecom"
+    elif host.endswith("ftqq.com"):
+        known_owner = "serverchan"
+    elif host.endswith("api.telegram.org"):
+        known_owner = "telegram"
+
+    label_map = {
+        "feishu": "飞书机器人",
+        "dingtalk": "钉钉机器人",
+        "wecom": "企业微信",
+        "serverchan": "Server酱",
+        "bark": "Bark",
+        "telegram": "Telegram",
+        "webhook": "通用 Webhook",
+    }
+
+    if ctype == "feishu":
+        if not is_http or not host.endswith(("feishu.cn", "larksuite.com")):
+            hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "feishu" else ""
+            raise ValueError(f"飞书机器人地址必须为 open.feishu.cn / larksuite.com 的 HTTPS Webhook{hint}")
+        return
+
+    if ctype == "dingtalk":
+        if not is_http or not host.endswith("dingtalk.com"):
+            hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "dingtalk" else ""
+            raise ValueError(f"钉钉机器人地址必须为 oapi.dingtalk.com 的 HTTPS Webhook{hint}")
+        return
+
+    if ctype == "wecom":
+        if not is_http or not host.endswith("qyapi.weixin.qq.com"):
+            hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "wecom" else ""
+            raise ValueError(f"企业微信地址必须为 qyapi.weixin.qq.com 的 HTTPS Webhook{hint}")
+        return
+
+    if ctype == "serverchan":
+        if is_http:
+            if not host.endswith("ftqq.com"):
+                hint = f"（检测到这是 {label_map.get(known_owner, host)} 地址）" if known_owner else ""
+                raise ValueError(f"Server酱地址必须为 SendKey（SCT...）或 sctapi.ftqq.com 链接{hint}")
+        elif not tgt.startswith(("SCT", "SCU")) or len(tgt) < 8:
+            raise ValueError("Server酱请填写正确的 SendKey（通常以 SCT 开头）或完整推送 URL")
+        return
+
+    if ctype == "bark":
+        if not is_http:
+            raise ValueError("Bark 地址必须为有效的 HTTP/HTTPS 推送 URL（如 https://api.day.app/<Key>）")
+        if known_owner in ("feishu", "dingtalk", "wecom", "serverchan", "telegram"):
+            raise ValueError(f"当前选择了 Bark，但地址属于 {label_map[known_owner]}，请切换正确的通道类型")
+        return
+
+    if ctype == "telegram":
+        if is_http:
+            if not host.endswith("api.telegram.org"):
+                raise ValueError("Telegram URL 必须为 https://api.telegram.org/bot<TOKEN>/sendMessage")
+        elif ":" not in tgt or len(tgt) < 15:
+            raise ValueError("Telegram 请填写有效的 BotToken（格式如 123456:ABC...）或完整 sendMessage URL")
+        chat_id = str(ext.get("chat_id") or sec).strip()
+        if not chat_id:
+            raise ValueError("Telegram 通道必须在「签名 Secret / ChatID」栏填写目标 chat_id")
+        return
+
+    # 通用 webhook
+    if not is_http:
+        raise ValueError("通用 Webhook 必须为有效的 HTTP/HTTPS URL")
+    if known_owner in ("feishu", "dingtalk", "wecom", "serverchan", "telegram"):
+        raise ValueError(f"检测到这是 {label_map[known_owner]} 地址，请直接选择「{label_map[known_owner]}」类型以匹配正确消息格式")
+
+
+def validate_channel_response(channel_type: str, status_code: int, text: str) -> Tuple[bool, str]:
+    """
+    严格校验各平台业务返回码（飞书/钉钉/企微/Server酱/Bark/Telegram 业务失败也会返回 HTTP 200）。
+    """
+    snippet = (text or "").strip().replace("\n", " ")[:140]
+    if not (200 <= status_code < 300):
+        return False, f"HTTP {status_code}: {snippet or '请求失败'}"
+
+    ctype = str(channel_type or "").strip().lower()
+    if ctype == "webhook":
+        return True, f"OK ({status_code})"
+
+    try:
+        data = json.loads(text or "")
+    except Exception:
+        return False, f"响应非有效 JSON（HTTP {status_code}）: {snippet[:80]}"
+
+    if not isinstance(data, dict):
+        return False, f"响应格式异常（HTTP {status_code}）: {snippet[:80]}"
+
+    if ctype == "feishu":
+        if data.get("code") == 0 or data.get("StatusCode") == 0:
+            return True, "OK (飞书已受理)"
+        code = data.get("code", data.get("StatusCode", "unknown"))
+        msg = data.get("msg") or data.get("StatusMessage") or snippet[:80]
+        return False, f"飞书返回失败 (code={code}): {msg}"
+
+    if ctype in ("dingtalk", "wecom"):
+        label = "钉钉" if ctype == "dingtalk" else "企业微信"
+        if data.get("errcode") == 0:
+            return True, f"OK ({label}已受理)"
+        errcode = data.get("errcode", "unknown")
+        errmsg = data.get("errmsg") or snippet[:80]
+        return False, f"{label}返回失败 (errcode={errcode}): {errmsg}"
+
+    if ctype == "serverchan":
+        if data.get("code") == 0:
+            return True, "OK (Server酱已受理)"
+        return False, f"Server酱返回失败 (code={data.get('code')}): {data.get('message') or snippet[:80]}"
+
+    if ctype == "bark":
+        if data.get("code") == 200:
+            return True, "OK (Bark 已受理)"
+        return False, f"Bark 返回失败 (code={data.get('code')}): {data.get('message') or snippet[:80]}"
+
+    if ctype == "telegram":
+        if data.get("ok") is True:
+            return True, "OK (Telegram 已受理)"
+        return False, f"Telegram 返回失败: {data.get('description') or snippet[:80]}"
+
+    return True, f"OK ({status_code})"
+
+
 class NotificationDispatcher:
     """将异动事件分发到全部启用且满足严重度门槛的外部通道，单通道故障严格隔离。"""
 
@@ -139,25 +283,36 @@ class NotificationDispatcher:
         self.storage = storage
 
     def send_single(self, channel: Dict[str, Any], event: Dict[str, Any]) -> Tuple[bool, str]:
+        ch_id = channel.get("id")
+        ctype = str(channel.get("channel_type") or "").lower()
         try:
+            validate_channel_target(
+                ctype,
+                str(channel.get("target") or ""),
+                str(channel.get("secret") or ""),
+                channel.get("extra") if isinstance(channel.get("extra"), dict) else None,
+            )
             url, payload, headers = build_channel_request(channel, event)
             if not url.startswith(("http://", "https://")):
-                return False, "无效的 HTTP/HTTPS 目标地址"
+                msg = "无效的 HTTP/HTTPS 目标地址"
+                if ch_id:
+                    self.storage.record_channel_delivery(int(ch_id), msg)
+                return False, msg
             resp = http_client.post_json(url, payload, headers=headers, timeout=(3.5, 8.0))
-            if 200 <= resp.status_code < 300:
-                msg = f"OK ({resp.status_code})"
-                if channel.get("id"):
-                    self.storage.record_channel_delivery(int(channel["id"]), msg)
-                return True, msg
-            err = f"HTTP {resp.status_code}: {(resp.text or '')[:100]}"
-            if channel.get("id"):
-                self.storage.record_channel_delivery(int(channel["id"]), err)
+            ok, msg = validate_channel_response(ctype, resp.status_code, resp.text or "")
+            if ch_id:
+                self.storage.record_channel_delivery(int(ch_id), msg)
+            return ok, msg
+        except ValueError as exc:
+            err = f"配置校验失败: {str(exc)[:120]}"
+            if ch_id:
+                self.storage.record_channel_delivery(int(ch_id), err)
             return False, err
         except Exception as exc:
             err = f"发送异常: {str(exc)[:120]}"
             logger.warning("Notify channel %s failed: %s", channel.get("name"), err)
-            if channel.get("id"):
-                self.storage.record_channel_delivery(int(channel["id"]), err)
+            if ch_id:
+                self.storage.record_channel_delivery(int(ch_id), err)
             return False, err
 
     def dispatch(self, event: Dict[str, Any]) -> List[str]:

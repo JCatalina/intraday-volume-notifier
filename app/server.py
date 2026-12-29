@@ -317,7 +317,10 @@ def create_app(
 
     @app.put("/api/rules", tags=["rules"])
     def update_rules(patch: Dict[str, Any]):
-        updated = db.update_rules(patch or {})
+        try:
+            updated = db.update_rules(patch or {})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         return {"status": "success", "data": updated}
 
     # ------------------------------------------------------------------
@@ -329,7 +332,10 @@ def create_app(
 
     @app.post("/api/channels", tags=["channels"])
     def create_channel(body: ChannelCreateBody):
+        from app.notifier import validate_channel_target
+
         try:
+            validate_channel_target(body.channel_type, body.target, body.secret, body.extra)
             ch = db.create_channel(body.model_dump())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -337,12 +343,21 @@ def create_app(
 
     @app.put("/api/channels/{channel_id}", tags=["channels"])
     def update_channel(channel_id: int, body: ChannelUpdateBody):
+        from app.notifier import validate_channel_target
+
+        existing = db.get_channel(channel_id, mask_secrets=False)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="通知通道不存在")
+        patch = body.model_dump(exclude_unset=True)
+        eff_type = patch.get("channel_type") or existing["channel_type"]
+        eff_target = (patch.get("target") or "").strip() or existing["target"]
+        eff_secret = (patch.get("secret") or "").strip() or existing["secret"] if "secret" in patch and patch["secret"] is not None else existing["secret"]
+        eff_extra = patch.get("extra") if isinstance(patch.get("extra"), dict) else existing["extra"]
         try:
-            ch = db.update_channel(channel_id, body.model_dump(exclude_unset=True))
+            validate_channel_target(eff_type, eff_target, eff_secret, eff_extra)
+            ch = db.update_channel(channel_id, patch)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        if ch is None:
-            raise HTTPException(status_code=404, detail="通知通道不存在")
         return {"status": "success", "data": ch}
 
     @app.delete("/api/channels/{channel_id}", tags=["channels"])

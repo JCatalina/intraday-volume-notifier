@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -450,14 +451,25 @@ class Storage:
             if typ is bool:
                 cur[k] = bool(val)
             elif typ is int:
-                iv = int(val)
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError(f"规则参数 {k} 必须为有效整数")
+                if not math.isfinite(fv):
+                    raise ValueError(f"规则参数 {k} 必须为有限数值")
+                iv = int(round(fv))
                 if lo is not None:
                     iv = max(int(lo), iv)
                 if hi is not None:
                     iv = min(int(hi), iv)
                 cur[k] = iv
             elif typ is float:
-                fv = float(val)
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    raise ValueError(f"规则参数 {k} 必须为有效数字")
+                if not math.isfinite(fv):
+                    raise ValueError(f"规则参数 {k} 必须为有限数值")
                 if lo is not None:
                     fv = max(float(lo), fv)
                 if hi is not None:
@@ -518,7 +530,12 @@ class Storage:
             raw = item.get(key)
             if raw is None or str(raw).strip() == "":
                 return None
-            v = float(raw)
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"字段 {key} 必须为有效数字")
+            if not math.isfinite(v):
+                raise ValueError(f"字段 {key} 必须为有限数值")
             return round(v, 3) if v > 0 else None
 
         name = str(item.get("name") if "name" in item else (existing["name"] if existing else "")).strip()[:24]

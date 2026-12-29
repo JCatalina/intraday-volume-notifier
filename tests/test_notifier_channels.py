@@ -104,6 +104,69 @@ class TestNotifierChannels(unittest.TestCase):
         expected_sig = hmac.new(b"wh_secret", raw, hashlib.sha256).hexdigest()
         self.assertEqual(headers["X-Signature-SHA256"], expected_sig)
 
+    def test_target_mismatch_validation(self):
+        from app.notifier import validate_channel_target
+
+        # 典型用户误选：钉钉地址选成飞书
+        with self.assertRaises(ValueError) as ctx:
+            validate_channel_target("feishu", "https://oapi.dingtalk.com/robot/send?access_token=abc")
+        self.assertIn("钉钉机器人", str(ctx.exception))
+
+        # 反过来：飞书地址选成钉钉
+        with self.assertRaises(ValueError) as ctx:
+            validate_channel_target("dingtalk", "https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+        self.assertIn("飞书机器人", str(ctx.exception))
+
+        # 企业微信 / Server酱 / Telegram / 通用 Webhook
+        with self.assertRaises(ValueError):
+            validate_channel_target("wecom", "https://oapi.dingtalk.com/robot/send?access_token=abc")
+        with self.assertRaises(ValueError):
+            validate_channel_target("serverchan", "shortkey")
+        with self.assertRaises(ValueError):
+            validate_channel_target("telegram", "123456:ABCDEFGHIJKLMNOP", secret="")
+        with self.assertRaises(ValueError):
+            validate_channel_target("webhook", "https://oapi.dingtalk.com/robot/send?access_token=abc")
+
+        # 合法配置应通过
+        validate_channel_target("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+        validate_channel_target("dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=abc", secret="SEC123")
+        validate_channel_target("wecom", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1")
+        validate_channel_target("serverchan", "SCT1234567890")
+        validate_channel_target("bark", "https://api.day.app/mykey")
+        validate_channel_target("telegram", "123456:ABCDEFGHIJKLMNOP", secret="-100999888")
+        validate_channel_target("webhook", "https://hooks.example.com/ivn")
+
+    def test_http_200_business_error_detection(self):
+        from app.notifier import validate_channel_response
+
+        # 钉钉：HTTP 200 但业务错误必须判定失败
+        ok, msg = validate_channel_response("dingtalk", 200, '{"errcode":300001,"errmsg":"msgtype is required"}')
+        self.assertFalse(ok)
+        self.assertIn("300001", msg)
+        ok, _ = validate_channel_response("dingtalk", 200, '{"errcode":0,"errmsg":"ok"}')
+        self.assertTrue(ok)
+
+        # 飞书：HTTP 200 但 code != 0 / 非 JSON 必须判定失败
+        ok, msg = validate_channel_response("feishu", 200, '{"code":19001,"msg":"param invalid"}')
+        self.assertFalse(ok)
+        self.assertIn("19001", msg)
+        ok, _ = validate_channel_response("feishu", 200, '{"code":0,"msg":"success"}')
+        self.assertTrue(ok)
+        ok, _ = validate_channel_response("feishu", 200, '{"StatusCode":0,"StatusMessage":"success"}')
+        self.assertTrue(ok)
+        ok, _ = validate_channel_response("feishu", 200, "<html>error</html>")
+        self.assertFalse(ok)
+
+        # 企业微信 / Server酱 / Bark / Telegram
+        self.assertFalse(validate_channel_response("wecom", 200, '{"errcode":93000,"errmsg":"invalid webhook"}')[0])
+        self.assertTrue(validate_channel_response("wecom", 200, '{"errcode":0,"errmsg":"ok"}')[0])
+        self.assertFalse(validate_channel_response("serverchan", 200, '{"code":40001,"message":"bad key"}')[0])
+        self.assertTrue(validate_channel_response("serverchan", 200, '{"code":0,"message":""}')[0])
+        self.assertFalse(validate_channel_response("bark", 200, '{"code":400,"message":"bad"}')[0])
+        self.assertTrue(validate_channel_response("bark", 200, '{"code":200,"message":"success"}')[0])
+        self.assertFalse(validate_channel_response("telegram", 200, '{"ok":false,"description":"Unauthorized"}')[0])
+        self.assertTrue(validate_channel_response("telegram", 200, '{"ok":true,"result":{}}')[0])
+
     def test_dispatcher_isolates_failures_and_records_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Storage(Path(tmp) / "test.db")
@@ -112,13 +175,13 @@ class TestNotifierChannels(unittest.TestCase):
                     "name": "坏通道",
                     "channel_type": "wecom",
                     "min_severity": "warn",
-                    "target": "https://bad.example.com/hook",
+                    "target": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=bad",
                 })
                 c2 = db.create_channel({
                     "name": "好通道",
                     "channel_type": "feishu",
                     "min_severity": "warn",
-                    "target": "https://good.example.com/hook",
+                    "target": "https://open.feishu.cn/open-apis/bot/v2/hook/good",
                 })
                 c3 = db.create_channel({
                     "name": "仅强异动通道",
@@ -128,11 +191,11 @@ class TestNotifierChannels(unittest.TestCase):
                 })
 
                 def fake_post(url, payload, headers=None, timeout=None):
-                    if "bad.example.com" in url:
+                    if "key=bad" in url:
                         raise RuntimeError("connection timeout")
                     resp = MagicMock()
                     resp.status_code = 200
-                    resp.text = "ok"
+                    resp.text = '{"code":0,"msg":"success"}'
                     return resp
 
                 dispatcher = NotificationDispatcher(db)

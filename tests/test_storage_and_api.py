@@ -218,11 +218,22 @@ class TestStorageAndApi(unittest.TestCase):
             self.assertEqual(r_min.status_code, 200)
             self.assertGreaterEqual(r_min.json()["data"]["spike_count"], 1)
 
-            # 规则更新与上下界钳位
+            # 规则更新与上下界钳位 + 非法数值拒绝 (400)
             r_rules = client.put("/api/rules", json={"cooldown_minutes": 999, "minute_spike_ratio": 3.5})
             self.assertEqual(r_rules.status_code, 200)
             self.assertEqual(r_rules.json()["data"]["cooldown_minutes"], 240)
             self.assertEqual(r_rules.json()["data"]["minute_spike_ratio"], 3.5)
+            r_bad_rule = client.put("/api/rules", json={"minute_spike_ratio": "not-a-number"})
+            self.assertEqual(r_bad_rule.status_code, 400)
+
+            # 通道类型与 URL 不匹配必须被 API 拦截 (400)
+            r_bad_ch = client.post("/api/channels", json={
+                "name": "误选飞书的钉钉",
+                "channel_type": "feishu",
+                "target": "https://oapi.dingtalk.com/robot/send?access_token=abc",
+            })
+            self.assertEqual(r_bad_ch.status_code, 400)
+            self.assertIn("钉钉机器人", r_bad_ch.json()["detail"])
 
             # 模拟演练 & CSV 导出 & 仅清理演练记录
             r_sim = client.post("/api/alerts/simulate", json={"symbol": "300750", "name": "宁德时代", "direction": "down"})

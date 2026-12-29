@@ -1,7 +1,7 @@
 /**
  * 分时通知系统前端主逻辑（原生 ES6，零构建，极低内存与请求数）
  */
-import { renderMinuteChart, renderPulseChart } from "./charts.js?v=1.0.0";
+import { renderMinuteChart, renderPulseChart } from "./charts.js?v=1.0.3";
 
 const state = {
     activeView: "live",
@@ -12,6 +12,8 @@ const state = {
     radar: { items: [], hit_count: 0 },
     events: [],
     rules: {},
+    rulesDirty: false,
+    rulesInitialized: false,
     channels: [],
     minutePayload: null,
     soundEnabled: true,
@@ -368,6 +370,7 @@ function renderWatchlistTable() {
                 await apiJson(`/api/watchlist/${encodeURIComponent(code)}`, { method: "DELETE" });
                 showToast("已移除盯盘", `标的 ${code} 已从列表移除`, "neutral");
                 await refreshWatchlist();
+                renderRadarTable();
                 if (state.selectedStockCode === code) {
                     state.selectedStockCode = state.watchlist[0]?.code || null;
                     if (state.selectedStockCode) {
@@ -378,6 +381,7 @@ function renderWatchlistTable() {
                         const readoutEl = document.getElementById("minuteReadout");
                         if (titleEl) titleEl.textContent = "个股 1m 分时量能图";
                         if (readoutEl) readoutEl.textContent = "点击左侧任意自选股加载 1 分钟分时详情";
+                        renderMinuteChart(document.getElementById("minuteCanvas"), null);
                     }
                 }
             } catch (err) {
@@ -472,6 +476,7 @@ function renderRadarTable() {
 
     tbody.querySelectorAll("[data-radar-add]").forEach((btn) => {
         btn.addEventListener("click", async () => {
+            btn.disabled = true;
             try {
                 await apiJson("/api/watchlist", {
                     method: "POST",
@@ -481,6 +486,7 @@ function renderRadarTable() {
                 await refreshWatchlist();
                 renderRadarTable();
             } catch (err) {
+                btn.disabled = false;
                 showToast("添加失败", err.message, "down");
             }
         });
@@ -524,8 +530,10 @@ function renderChannelsList() {
     }
 
     box.innerHTML = state.channels
-        .map(
-            (ch) => `
+        .map((ch) => {
+            const stTxt = ch.last_status || "";
+            const stCls = !stTxt ? "muted" : stTxt.startsWith("OK") ? "down" : "up";
+            return `
             <div class="channel-card">
                 <div class="channel-meta">
                     <div class="channel-name">
@@ -537,8 +545,8 @@ function renderChannelsList() {
                     <div class="mono muted" style="font-size:11.5px;">
                         目标：${esc(ch.target_masked || "****")}${ch.has_secret ? " · 已配置签名密钥" : ""}
                     </div>
-                    <div class="muted" style="font-size:11.5px;">
-                        最近投递：${esc(ch.last_sent_at || "尚未发送")} ${ch.last_status ? `（${esc(ch.last_status)}）` : ""}
+                    <div class="${stCls}" style="font-size:11.5px;">
+                        最近投递：${esc(ch.last_sent_at || "尚未发送")} ${stTxt ? `（${esc(stTxt)}）` : ""}
                     </div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -546,8 +554,8 @@ function renderChannelsList() {
                     <button type="button" class="btn btn-sm" data-ch-toggle="${ch.id}" data-enabled="${ch.enabled ? "1" : "0"}">${ch.enabled ? "停用" : "启用"}</button>
                     <button type="button" class="btn btn-danger btn-sm" data-ch-del="${ch.id}">删除</button>
                 </div>
-            </div>`
-        )
+            </div>`;
+        })
         .join("");
 
     box.querySelectorAll("[data-ch-test]").forEach((btn) => {
@@ -567,6 +575,7 @@ function renderChannelsList() {
 
     box.querySelectorAll("[data-ch-toggle]").forEach((btn) => {
         btn.addEventListener("click", async () => {
+            btn.disabled = true;
             try {
                 await apiJson(`/api/channels/${btn.dataset.chToggle}`, {
                     method: "PUT",
@@ -574,6 +583,7 @@ function renderChannelsList() {
                 });
                 await refreshChannels();
             } catch (err) {
+                btn.disabled = false;
                 showToast("更新失败", err.message, "down");
             }
         });
@@ -581,11 +591,13 @@ function renderChannelsList() {
 
     box.querySelectorAll("[data-ch-del]").forEach((btn) => {
         btn.addEventListener("click", async () => {
+            btn.disabled = true;
             try {
                 await apiJson(`/api/channels/${btn.dataset.chDel}`, { method: "DELETE" });
                 showToast("已删除通道", "外部通知通道已移除", "neutral");
                 await refreshChannels();
             } catch (err) {
+                btn.disabled = false;
                 showToast("删除失败", err.message, "down");
             }
         });
@@ -647,7 +659,12 @@ async function refreshOverview() {
         renderEventsFeed();
         renderWatchlistTable();
         renderRadarTable();
-        fillRulesForm(state.rules);
+        const rulesForm = document.getElementById("rulesForm");
+        const isEditingRules = state.rulesDirty || (rulesForm && rulesForm.contains(document.activeElement));
+        if (!state.rulesInitialized || !isEditingRules) {
+            fillRulesForm(state.rules);
+            state.rulesInitialized = true;
+        }
         if (!state.selectedStockCode && state.watchlist.length) {
             state.selectedStockCode = state.watchlist[0].code;
         }
@@ -744,10 +761,31 @@ function switchView(viewName) {
         } else if (state.minutePayload) {
             setTimeout(() => renderMinuteChart(document.getElementById("minuteCanvas"), state.minutePayload), 20);
         }
+    } else if (viewName === "radar") {
+        renderRadarTable();
     } else if (viewName === "settings") {
         refreshChannels();
         refreshHealthPanel();
     }
+}
+
+const CHANNEL_HINTS = {
+    feishu: { target: "https://open.feishu.cn/open-apis/bot/v2/hook/...", secret: "飞书签名校验 Secret（可选）" },
+    dingtalk: { target: "https://oapi.dingtalk.com/robot/send?access_token=...", secret: "钉钉加签密钥 SEC...（可选）" },
+    wecom: { target: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...", secret: "企业微信无需签名（留空）" },
+    serverchan: { target: "SCT... SendKey 或完整 ftqq.com 链接", secret: "无需填写（留空）" },
+    bark: { target: "https://api.day.app/<你的DeviceKey>", secret: "无需填写（留空）" },
+    telegram: { target: "BotToken（格式 123456:ABC...）", secret: "必填：Telegram chat_id（如 -100xxx）" },
+    webhook: { target: "https://your-server.example.com/webhook", secret: "HMAC-SHA256 签名密钥（可选）" },
+};
+
+function updateChannelPlaceholders() {
+    const typeEl = document.getElementById("chType");
+    const tgtEl = document.getElementById("chTarget");
+    const secEl = document.getElementById("chSecret");
+    const hint = CHANNEL_HINTS[typeEl?.value] || CHANNEL_HINTS.webhook;
+    if (tgtEl) tgtEl.placeholder = hint.target;
+    if (secEl) secEl.placeholder = hint.secret;
 }
 
 // ---------------------------------------------------------------------------
@@ -783,7 +821,11 @@ function bindEvents() {
         try {
             const res = await apiJson("/api/scan/now?notify=false", { method: "POST" });
             await refreshOverview();
-            showToast("巡检完成", `耗时 ${res.data?.elapsed_sec ?? "--"}s · RSS ${res.data?.rss_mb ?? "--"} MiB`, "up");
+            if (res.data?.status === "busy") {
+                showToast("巡检进行中", "后台已有巡检轮次在运行，稍后自动刷新", "neutral");
+            } else {
+                showToast("巡检完成", `耗时 ${res.data?.elapsed_sec ?? "--"}s · RSS ${res.data?.rss_mb ?? "--"} MiB`, "up");
+            }
         } catch (err) {
             showToast("巡检失败", err.message, "down");
         } finally {
@@ -817,10 +859,15 @@ function bindEvents() {
     document.getElementById("btnSimulateDown")?.addEventListener("click", () => triggerSim("down"));
 
     document.getElementById("btnClearSim")?.addEventListener("click", async () => {
-        await apiJson("/api/events?simulated_only=true", { method: "DELETE" });
-        const res = await apiJson("/api/events?limit=80");
-        state.events = res.data || [];
-        renderEventsFeed();
+        try {
+            const delRes = await apiJson("/api/events?simulated_only=true", { method: "DELETE" });
+            const res = await apiJson("/api/events?limit=80");
+            state.events = res.data || [];
+            renderEventsFeed();
+            showToast("已清空演练", `移除 ${delRes.deleted ?? 0} 条演练记录`, "neutral");
+        } catch (err) {
+            showToast("清空失败", err.message, "down");
+        }
     });
 
     ["filterScope", "filterDirection", "filterSeverity"].forEach((id) => {
@@ -850,6 +897,7 @@ function bindEvents() {
             e.target.reset();
             showToast("已加入盯盘", `${res.data.name || res.data.code} (${res.data.code})`, "up");
             await refreshWatchlist();
+            renderRadarTable();
             loadStockMinute(res.data.code);
         } catch (err) {
             showToast("添加失败", err.message, "down");
@@ -861,12 +909,32 @@ function bindEvents() {
     });
 
     document.getElementById("radarOnlyHits")?.addEventListener("change", renderRadarTable);
-    document.getElementById("btnRefreshRadar")?.addEventListener("click", async () => {
-        await apiJson("/api/scan/now?notify=false", { method: "POST" });
-        await refreshOverview();
+    document.getElementById("btnRefreshRadar")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+            const res = await apiJson("/api/scan/now?notify=false", { method: "POST" });
+            await refreshOverview();
+            showToast(res.data?.status === "busy" ? "巡检进行中" : "雷达已刷新", `耗时 ${res.data?.elapsed_sec ?? "--"}s`, "up");
+        } catch (err) {
+            showToast("刷新雷达失败", err.message, "down");
+        } finally {
+            btn.disabled = false;
+        }
     });
 
-    document.getElementById("rulesForm")?.addEventListener("submit", async (e) => {
+    const rulesForm = document.getElementById("rulesForm");
+    if (rulesForm) {
+        ["input", "change"].forEach((evtName) => {
+            rulesForm.addEventListener(evtName, () => {
+                state.rulesDirty = true;
+                const hint = document.getElementById("rulesSaveHint");
+                if (hint) hint.textContent = "有未保存更改";
+            });
+        });
+    }
+
+    rulesForm?.addEventListener("submit", async (e) => {
         e.preventDefault();
         const hint = document.getElementById("rulesSaveHint");
         const num = (id) => Number(document.getElementById(id).value);
@@ -897,12 +965,16 @@ function bindEvents() {
                 }),
             });
             state.rules = res.data;
+            state.rulesDirty = false;
             if (hint) hint.textContent = "已保存并实时生效";
             showToast("规则已更新", "新阈值将在下一轮巡检立即生效", "up");
         } catch (err) {
             showToast("保存失败", err.message, "down");
         }
     });
+
+    document.getElementById("chType")?.addEventListener("change", updateChannelPlaceholders);
+    updateChannelPlaceholders();
 
     document.getElementById("channelForm")?.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -918,6 +990,7 @@ function bindEvents() {
                 }),
             });
             e.target.reset();
+            updateChannelPlaceholders();
             showToast("已新增通道", "可点击「测试发送」验证连通性", "up");
             await refreshChannels();
         } catch (err) {
@@ -925,12 +998,16 @@ function bindEvents() {
         }
     });
 
-    document.getElementById("btnRefreshHealth")?.addEventListener("click", refreshHealthPanel);
+    document.getElementById("btnRefreshHealth")?.addEventListener("click", async () => {
+        await refreshHealthPanel();
+        showToast("状态已刷新", "已读取最新内存与数据源健康指标", "neutral");
+    });
 
     window.addEventListener("resize", () => {
         if (state.activeView === "live" && state.pulseData) renderPulseSection();
         if (state.activeView === "watchlist" && state.minutePayload) {
-            renderMinuteChart(document.getElementById("minuteCanvas"), state.minutePayload);
+            const canvas = document.getElementById("minuteCanvas");
+            renderMinuteChart(canvas, state.minutePayload, canvas?._minuteState?.onHoverBar);
         }
     });
 }
