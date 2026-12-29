@@ -7,7 +7,7 @@
     <meta name="description" content="专为 1 vCPU / 512 MiB 轻量化环境打造的 A 股分时成交量异动监测与多通道实时通知系统。">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpolyline points='27 16 22 16 19 25 13 7 10 16 5 16' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/static/styles/tokens.css?v=1.0.0">
-    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.5">
+    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.6">
 </head>
 <body>
     <header class="app-header">
@@ -58,7 +58,7 @@
                     <div class="card global-card" id="globalSentimentCard">
                         <div class="global-header">
                             <div class="global-summary-wrap">
-                                <span class="global-summary-text" id="globalSummaryLine">外围风向：正在加载纳指期 / VIX / 韩国KOSPI / 恒生科技…</span>
+                                <span class="global-summary-text" id="globalSummaryLine">外围风向：正在加载纳指期 / 富时A50 / VIX / 离岸RMB / 韩国KOSPI / 恒生科技…</span>
                                 <span class="pulse-verdict-tag tone-neutral" id="globalMoodBadge" style="margin:0;">待更新</span>
                             </div>
                             <div class="global-actions">
@@ -83,6 +83,8 @@
                             <span class="mono muted" id="pulseUpdatedAt">--</span>
                         </div>
 
+                        <div class="breadth-bar" id="breadthBar" style="display:none;"></div>
+
                         <div class="pulse-grid" id="pulseOverviewGrid"></div>
 
                         <div class="chart-readout mono" id="pulseReadout">悬停下方图表查看逐根 5 分钟去 U 型同时段量比</div>
@@ -100,6 +102,7 @@
                             <span class="card-subtitle" id="eventsMetaSubtitle">冷却防轰炸 · SQLite 持久化</span>
                         </div>
                         <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                            <button type="button" class="btn btn-sm" id="btnSendDigest" title="立即生成并推送当前市场速览简报">即时简报</button>
                             <button type="button" class="btn btn-soft btn-sm" id="btnSimulateUp" title="演练拉升通知">演练拉升</button>
                             <button type="button" class="btn btn-sm" id="btnSimulateDown" title="演练下杀通知">演练下杀</button>
                         </div>
@@ -112,6 +115,7 @@
                             <option value="global">外围风向</option>
                             <option value="stock">自选盯盘</option>
                             <option value="radar">活跃雷达</option>
+                            <option value="digest">定时简报</option>
                         </select>
                         <select class="select-input" id="filterDirection" aria-label="方向筛选">
                             <option value="all">全部方向</option>
@@ -180,7 +184,7 @@
                         <div class="card-header">
                             <div>
                                 <h3 class="card-title" id="minuteChartTitle">个股 1m 分时量能图</h3>
-                                <span class="card-subtitle" id="minuteChartSub">蓝线=分时价 · 橙线=官方 VWAP · 三角=1m 放量脉冲</span>
+                                <span class="card-subtitle" id="minuteChartSub">蓝线=分时价 · 橙线=官方 VWAP · 虚线=防守/目标价 · 三角=1m 脉冲</span>
                             </div>
                             <button type="button" class="btn btn-sm" id="btnRefreshMinute">刷新 1m</button>
                         </div>
@@ -340,6 +344,18 @@
                                     <span class="help-tip help-tip-right" tabindex="0" data-tip="强烈建议开启：仅在盘中交易时段（09:30–11:30、13:00–15:00）推送新异动，午休、盘后、周末与法定节假日不发打扰通知。" aria-label="非交易时段静默说明">?</span>
                                 </span>
                             </label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleDigestEnabled">
+                                <span class="field-check-text">盘前/午间/收盘定时简报
+                                    <span class="help-tip" tabindex="0" data-tip="交易日 09:15 盘前速览、11:31 午间复盘、15:01 收盘汇总自动推送 1 次市场全景（外围风向+五指数+涨跌宽度+自选异动），不受非交易时段静默限制。" aria-label="定时简报说明">?</span>
+                                </span>
+                            </label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleMergeAlerts">
+                                <span class="field-check-text">同标的并发规则合并
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="同一轮巡检中，若同一只股票同时触发多条同方向规则（如 1m 放量脉冲 + 3m 急拉 + 穿 VWAP），自动合并为 1 条综合告警，避免手机连续刷屏。" aria-label="同标的合并说明">?</span>
+                                </span>
+                            </label>
                             <div class="field">
                                 <label for="ruleRadarRatio">雷达放量门槛 (倍)
                                     <span class="help-tip" tabindex="0" data-tip="活跃雷达表格中标记「放量命中」的量比门槛（默认 2.2x；触发外部推送通知要求 ≥ 门槛 × 1.25，即默认 2.75x）。建议 2.0–3.0。" aria-label="雷达放量门槛说明">?</span>
@@ -370,7 +386,7 @@
                         <label class="field-check">
                             <input type="checkbox" id="ruleGlobalEnabled">
                             <span class="field-check-text">启用外围风向异动通知
-                                <span class="help-tip" tabindex="0" data-tip="监控纳指期货、VIX恐慌指数、韩国KOSPI与恒生科技。无实时量能的标的（如VIX、恒生科技）自动降级为仅监测 5m/15m 价格急拉/下杀，且 VIX 上涨按恐慌升温（偏空）反向标定。" aria-label="外围风向开关说明">?</span>
+                                <span class="help-tip" tabindex="0" data-tip="监控纳指期货、富时A50、VIX恐慌指数、离岸人民币、韩国KOSPI与恒生科技，并与A股五指数联动检测共振/背离。无实时量能的标的（如VIX、恒生科技）自动降级为仅监测 5m/15m 价格急拉/下杀，且 VIX 上涨按恐慌升温（偏空）反向标定。" aria-label="外围风向开关说明">?</span>
                             </span>
                         </label>
                         <div class="form-grid">
@@ -468,6 +484,6 @@
 
     <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-    <script type="module" src="/static/js/app.js?v=1.0.7"></script>
+    <script type="module" src="/static/js/app.js?v=1.0.8"></script>
 </body>
 </html>
