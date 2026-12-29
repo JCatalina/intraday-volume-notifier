@@ -6,6 +6,7 @@ SQLite (WAL 模式) 持久化存储层：
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -17,6 +18,19 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.calendar_cn import now_cn
 from app.config import mask_secret, settings
+from app.firestore_sync import (
+    COLL_CHANNELS,
+    COLL_COOLDOWNS,
+    COLL_EVENTS,
+    COLL_META,
+    COLL_SETTINGS,
+    COLL_WATCHLIST,
+    FirestoreSyncClient,
+    FirestoreSyncError,
+    cooldown_doc_id,
+)
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WATCHLIST: List[Dict[str, Any]] = [
     {"code": "600519", "name": "贵州茅台", "group_name": "核心蓝筹", "note": "权重风向标"},
@@ -72,8 +86,16 @@ def normalize_stock_code(raw: Any) -> str:
 class Storage:
     """线程安全 SQLite 存储（WAL 模式 + 单连接串行锁，极低内存占用）。"""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        *,
+        sync_client: Optional[FirestoreSyncClient] = None,
+    ) -> None:
         self.db_path = Path(db_path) if db_path is not None else settings.db_path
+        self.sync_client: Optional[FirestoreSyncClient] = (
+            sync_client if sync_client is not None else FirestoreSyncClient.from_env()
+        )
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._init_db()
@@ -98,6 +120,202 @@ class Storage:
                 except Exception:
                     pass
                 self._conn = None
+
+    def _seed_local_defaults(self, conn: sqlite3.Connection) -> str:
+        now_s = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
+            ("rules", json.dumps(DEFAULT_RULES, ensure_ascii=False), now_s),
+        )
+        for item in DEFAULT_WATCHLIST:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO watchlist
+                (code, name, group_name, enabled, note, created_at, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?, ?)
+                """,
+                (item["code"], item["name"], item["group_name"], item["note"], now_s, now_s),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
+            ("initialized_v1", "1", now_s),
+        )
+        return now_s
+
+    def _hydrate_from_firestore(self, conn: sqlite3.Connection) -> None:
+        """冷启动从 Firestore 恢复全部配置与近期状态到 SQLite；空库时上传默认种子。"""
+        assert self.sync_client is not None
+        meta = self.sync_client.get_doc(COLL_META, "state")
+        now_s = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+
+        if meta is None:
+            # 首次在全新空 Firestore 上启动：写入本地默认规则/自选并同步至云端
+            self._seed_local_defaults(conn)
+            conn.commit()
+            self.sync_client.set_doc(COLL_SETTINGS, "rules", dict(DEFAULT_RULES))
+            for item in self.list_watchlist():
+                self.sync_client.set_doc(COLL_WATCHLIST, item["code"], item)
+            self.sync_client.set_doc(COLL_META, "state", {"initialized_v1": "1", "seeded_at": now_s})
+            self.sync_client.hydrated = True
+            logger.info("Firestore empty: seeded default rules and %d watchlist items", len(DEFAULT_WATCHLIST))
+            return
+
+        # Firestore 已有权威数据：以云端为准重建本地 SQLite 视图
+        rules_doc = self.sync_client.get_doc(COLL_SETTINGS, "rules")
+        wl_docs = self.sync_client.list_docs(COLL_WATCHLIST)
+        ch_docs = self.sync_client.list_docs(COLL_CHANNELS)
+        cd_docs = self.sync_client.list_docs(COLL_COOLDOWNS)
+        ev_docs = self.sync_client.list_docs(COLL_EVENTS)
+
+        conn.execute("DELETE FROM watchlist")
+        conn.execute("DELETE FROM notify_channels")
+        conn.execute("DELETE FROM cooldowns")
+        conn.execute("DELETE FROM alert_events")
+
+        merged_rules = dict(DEFAULT_RULES)
+        if isinstance(rules_doc, dict):
+            merged_rules.update(rules_doc)
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
+            ("rules", json.dumps(merged_rules, ensure_ascii=False), now_s),
+        )
+
+        for _doc_id, item in wl_docs:
+            code = normalize_stock_code(item.get("code") or _doc_id)
+            if not code:
+                continue
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO watchlist (
+                    code, name, group_name, enabled,
+                    minute_spike_ratio, minute_min_amount_wan, daily_proj_ratio,
+                    defense_price, target_price, note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    code,
+                    str(item.get("name") or ""),
+                    str(item.get("group_name") or "默认自选"),
+                    1 if item.get("enabled", True) else 0,
+                    item.get("minute_spike_ratio"),
+                    item.get("minute_min_amount_wan"),
+                    item.get("daily_proj_ratio"),
+                    item.get("defense_price"),
+                    item.get("target_price"),
+                    str(item.get("note") or ""),
+                    str(item.get("created_at") or now_s),
+                    str(item.get("updated_at") or now_s),
+                ),
+            )
+
+        max_ch_id = 0
+        for doc_id, ch in ch_docs:
+            cid = int(ch.get("id") or doc_id)
+            max_ch_id = max(max_ch_id, cid)
+            extra_obj = ch.get("extra") if isinstance(ch.get("extra"), dict) else {}
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO notify_channels (
+                    id, name, channel_type, enabled, min_severity,
+                    target, secret, extra_json, last_status, last_sent_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    str(ch.get("name") or ""),
+                    str(ch.get("channel_type") or "webhook"),
+                    1 if ch.get("enabled", True) else 0,
+                    str(ch.get("min_severity") or "warn"),
+                    str(ch.get("target") or ""),
+                    str(ch.get("secret") or ""),
+                    json.dumps(extra_obj, ensure_ascii=False),
+                    str(ch.get("last_status") or ""),
+                    str(ch.get("last_sent_at") or ""),
+                    str(ch.get("created_at") or now_s),
+                    str(ch.get("updated_at") or now_s),
+                ),
+            )
+
+        cd_cutoff = time.time() - 2 * 86400.0
+        for _doc_id, cd in cd_docs:
+            dk = str(cd.get("dedup_key") or "")
+            last_ts = float(cd.get("last_ts") or 0.0)
+            if not dk or last_ts < cd_cutoff:
+                continue
+            conn.execute(
+                "INSERT OR REPLACE INTO cooldowns(dedup_key, last_ts, last_time) VALUES (?, ?, ?)",
+                (dk, last_ts, str(cd.get("last_time") or now_s)),
+            )
+
+        ev_rows = sorted(
+            (ev for _doc_id, ev in ev_docs if isinstance(ev, dict)),
+            key=lambda x: float(x.get("created_ts") or 0.0),
+            reverse=True,
+        )[:120]
+        max_ev_id = 0
+        for ev in ev_rows:
+            eid = int(ev.get("id") or 0)
+            if eid <= 0:
+                continue
+            max_ev_id = max(max_ev_id, eid)
+            metrics = ev.get("metrics") if isinstance(ev.get("metrics"), dict) else {}
+            notified = ev.get("notified_channels") if isinstance(ev.get("notified_channels"), list) else []
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO alert_events (
+                    id, event_key, trade_date, event_time, created_ts,
+                    scope, symbol, name, rule_type, direction, severity,
+                    title, summary, price, change_pct, vol_ratio, amount_wan,
+                    metrics_json, notified_channels, is_simulated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eid,
+                    str(ev.get("event_key") or ""),
+                    str(ev.get("trade_date") or ""),
+                    str(ev.get("event_time") or ""),
+                    float(ev.get("created_ts") or 0.0),
+                    str(ev.get("scope") or "stock"),
+                    str(ev.get("symbol") or ""),
+                    str(ev.get("name") or ""),
+                    str(ev.get("rule_type") or ""),
+                    str(ev.get("direction") or "neutral"),
+                    str(ev.get("severity") or "warn"),
+                    str(ev.get("title") or ""),
+                    str(ev.get("summary") or ""),
+                    ev.get("price"),
+                    ev.get("change_pct"),
+                    ev.get("vol_ratio"),
+                    ev.get("amount_wan"),
+                    json.dumps(metrics, ensure_ascii=False),
+                    json.dumps(notified, ensure_ascii=False),
+                    1 if ev.get("is_simulated") else 0,
+                ),
+            )
+
+        if max_ch_id > 0:
+            conn.execute(
+                "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('notify_channels', ?)",
+                (max_ch_id,),
+            )
+        if max_ev_id > 0:
+            conn.execute(
+                "INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('alert_events', ?)",
+                (max_ev_id,),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
+            ("initialized_v1", "1", now_s),
+        )
+        conn.commit()
+        self.sync_client.hydrated = True
+        logger.info(
+            "Hydrated from Firestore (%s): %d watchlist, %d channels, %d events",
+            self.sync_client.database_id,
+            len(wl_docs),
+            len(ch_docs),
+            len(ev_rows),
+        )
 
     def _init_db(self) -> None:
         with self._lock:
@@ -174,27 +392,15 @@ class Storage:
                 );
                 """
             )
-            # 首次初始化写入默认规则与示例自选池（仅当空表且尚未初始化过）
+            if self.sync_client is not None:
+                try:
+                    self._hydrate_from_firestore(conn)
+                    return
+                except FirestoreSyncError as exc:
+                    logger.warning("Firestore hydration failed, falling back to local SQLite seed: %s", exc)
             row = conn.execute("SELECT value FROM settings_kv WHERE key='initialized_v1'").fetchone()
-            now_s = now_cn().strftime("%Y-%m-%d %H:%M:%S")
             if row is None:
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
-                    ("rules", json.dumps(DEFAULT_RULES, ensure_ascii=False), now_s),
-                )
-                for item in DEFAULT_WATCHLIST:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO watchlist
-                        (code, name, group_name, enabled, note, created_at, updated_at)
-                        VALUES (?, ?, ?, 1, ?, ?, ?)
-                        """,
-                        (item["code"], item["name"], item["group_name"], item["note"], now_s, now_s),
-                    )
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings_kv(key, value, updated_at) VALUES (?, ?, ?)",
-                    ("initialized_v1", "1", now_s),
-                )
+                self._seed_local_defaults(conn)
             conn.commit()
 
     # ------------------------------------------------------------------
@@ -266,6 +472,8 @@ class Storage:
                 ("rules", json.dumps(cur, ensure_ascii=False), now_s),
             )
             conn.commit()
+        if self.sync_client is not None:
+            self.sync_client.set_doc(COLL_SETTINGS, "rules", cur)
         return cur
 
     # ------------------------------------------------------------------
@@ -370,6 +578,8 @@ class Storage:
             conn.commit()
         res = self.get_watchlist_item(code)
         assert res is not None
+        if self.sync_client is not None:
+            self.sync_client.set_doc(COLL_WATCHLIST, code, res)
         return res
 
     def update_stock_name_if_empty(self, code: str, name: str) -> None:
@@ -377,13 +587,19 @@ class Storage:
         clean = str(name or "").strip()[:24]
         if not norm or not clean:
             return
+        changed = False
         with self._lock:
             conn = self._connect()
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE watchlist SET name = ? WHERE code = ? AND (name = '' OR name = code)",
                 (clean, norm),
             )
+            changed = cur.rowcount > 0
             conn.commit()
+        if changed and self.sync_client is not None:
+            item = self.get_watchlist_item(norm)
+            if item is not None:
+                self.sync_client.set_doc(COLL_WATCHLIST, norm, item)
 
     def delete_watchlist_item(self, code: str) -> bool:
         norm = normalize_stock_code(code)
@@ -393,7 +609,10 @@ class Storage:
             conn = self._connect()
             cur = conn.execute("DELETE FROM watchlist WHERE code = ?", (norm,))
             conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted and self.sync_client is not None:
+            self.sync_client.delete_doc(COLL_WATCHLIST, norm)
+        return deleted
 
     # ------------------------------------------------------------------
     # 通知通道配置
@@ -468,6 +687,10 @@ class Storage:
             )
             conn.commit()
             cid = int(cur.lastrowid)
+        if self.sync_client is not None:
+            raw_res = self.get_channel(cid, mask_secrets=False)
+            if raw_res is not None:
+                self.sync_client.set_doc(COLL_CHANNELS, str(cid), raw_res)
         res = self.get_channel(cid, mask_secrets=True)
         assert res is not None
         return res
@@ -514,6 +737,10 @@ class Storage:
                 ),
             )
             conn.commit()
+        if self.sync_client is not None:
+            raw_res = self.get_channel(channel_id, mask_secrets=False)
+            if raw_res is not None:
+                self.sync_client.set_doc(COLL_CHANNELS, str(channel_id), raw_res)
         return self.get_channel(channel_id, mask_secrets=True)
 
     def record_channel_delivery(self, channel_id: int, status_text: str) -> None:
@@ -525,13 +752,20 @@ class Storage:
                 (str(status_text)[:160], now_s, int(channel_id)),
             )
             conn.commit()
+        if self.sync_client is not None:
+            raw_res = self.get_channel(channel_id, mask_secrets=False)
+            if raw_res is not None:
+                self.sync_client.set_doc(COLL_CHANNELS, str(channel_id), raw_res)
 
     def delete_channel(self, channel_id: int) -> bool:
         with self._lock:
             conn = self._connect()
             cur = conn.execute("DELETE FROM notify_channels WHERE id = ?", (int(channel_id),))
             conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted and self.sync_client is not None:
+            self.sync_client.delete_doc(COLL_CHANNELS, str(channel_id))
+        return deleted
 
     # ------------------------------------------------------------------
     # 冷却去重与异动事件记录
@@ -557,6 +791,13 @@ class Storage:
                 (dedup_key, ts, now_s),
             )
             conn.commit()
+        if self.sync_client is not None:
+            self.sync_client.set_doc(
+                COLL_COOLDOWNS,
+                cooldown_doc_id(dedup_key),
+                {"dedup_key": dedup_key, "last_ts": ts, "last_time": now_s},
+                retries=0,
+            )
 
     def save_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         now_dt = now_cn()
@@ -609,6 +850,8 @@ class Storage:
         saved["metrics"] = metrics
         saved["notified_channels"] = notified
         saved["is_simulated"] = bool(event.get("is_simulated"))
+        if self.sync_client is not None:
+            self.sync_client.set_doc(COLL_EVENTS, str(eid), saved, retries=0)
         return saved
 
     def update_event_notified(self, event_id: int, channels: List[str]) -> None:
@@ -619,6 +862,18 @@ class Storage:
                 (json.dumps(channels, ensure_ascii=False), int(event_id)),
             )
             conn.commit()
+        if self.sync_client is not None:
+            with self._lock:
+                row = self._connect().execute("SELECT * FROM alert_events WHERE id = ?", (int(event_id),)).fetchone()
+            if row is not None:
+                d = dict(row)
+                try:
+                    d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+                except Exception:
+                    d["metrics"] = {}
+                d["notified_channels"] = list(channels)
+                d["is_simulated"] = bool(d.get("is_simulated"))
+                self.sync_client.set_doc(COLL_EVENTS, str(event_id), d, retries=0)
 
     def list_events(
         self,
@@ -674,14 +929,21 @@ class Storage:
         return out
 
     def clear_events(self, simulated_only: bool = False) -> int:
+        deleted_ids: List[int] = []
         with self._lock:
             conn = self._connect()
             if simulated_only:
+                deleted_ids = [int(r[0]) for r in conn.execute("SELECT id FROM alert_events WHERE is_simulated = 1").fetchall()]
                 cur = conn.execute("DELETE FROM alert_events WHERE is_simulated = 1")
             else:
+                deleted_ids = [int(r[0]) for r in conn.execute("SELECT id FROM alert_events").fetchall()]
                 cur = conn.execute("DELETE FROM alert_events")
             conn.commit()
-            return cur.rowcount
+            count = cur.rowcount
+        if self.sync_client is not None and deleted_ids:
+            for eid in deleted_ids[:120]:
+                self.sync_client.delete_doc(COLL_EVENTS, str(eid), retries=0)
+        return count
 
     def prune_old_records(self, retention_days: Optional[int] = None, max_rows: Optional[int] = None) -> int:
         """定期清理超期事件与过期冷却记录，防止 SQLite 在小内存容器内无限增长。"""
@@ -716,7 +978,8 @@ class Storage:
             ev_today = conn.execute("SELECT COUNT(*) FROM alert_events WHERE trade_date = ?", (today,)).fetchone()[0]
             ev_total = conn.execute("SELECT COUNT(*) FROM alert_events").fetchone()[0]
         db_size_kb = round(self.db_path.stat().st_size / 1024.0, 1) if self.db_path.exists() else 0.0
-        return {
+        info: Dict[str, Any] = {
+            "backend": "firestore+sqlite" if self.sync_client is not None else "sqlite",
             "watchlist_total": wl_total,
             "watchlist_enabled": wl_enabled,
             "channels_enabled": ch_enabled,
@@ -724,3 +987,6 @@ class Storage:
             "events_total": ev_total,
             "db_size_kb": db_size_kb,
         }
+        if self.sync_client is not None:
+            info["firestore"] = self.sync_client.status()
+        return info

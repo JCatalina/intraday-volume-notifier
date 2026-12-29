@@ -105,6 +105,23 @@ class Settings:
     def trust_env_proxy(self) -> bool:
         return env_bool("IVN_TRUST_ENV", False)
 
+    @property
+    def firestore_database_id(self) -> str:
+        """可选 Firestore 数据库 ID；留空时纯本地 SQLite 运行，非空时启用 Firestore+SQLite 双模式。"""
+        return (os.environ.get("IVN_FIRESTORE_DATABASE") or "").strip()
+
+    @property
+    def firestore_project_id(self) -> str:
+        for key in ("IVN_FIRESTORE_PROJECT", "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT"):
+            val = (os.environ.get(key) or "").strip()
+            if val:
+                return val
+        return ""
+
+    @property
+    def firestore_enabled(self) -> bool:
+        return bool(self.firestore_database_id)
+
 
 settings = Settings()
 

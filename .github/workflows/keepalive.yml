@@ -1,0 +1,35 @@
+name: Trading-Hour Keep-Alive (Cloud Run)
+
+on:
+  schedule:
+    # A股交易时段（北京时间 Mon-Fri 09:15-11:35 / 12:55-15:10 -> UTC 01:15-07:10）每 5 分钟保活一次
+    - cron: "*/5 1-7 * * 1-5"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      TARGET_URL: ${{ vars.IVN_HEALTH_URL || 'https://fenshi-notify.cloud.run/api/health' }}
+    steps:
+      - name: Check CST trading window & ping health endpoint
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            HHMM=$(TZ=Asia/Shanghai date +%H%M)
+            echo "Current CST time: $HHMM"
+            if ! { [ "$HHMM" -ge 915 ] && [ "$HHMM" -le 1135 ]; } && \
+               ! { [ "$HHMM" -ge 1255 ] && [ "$HHMM" -le 1510 ]; }; then
+              echo "Outside A-share monitoring window, skipping ping."
+              exit 0
+            fi
+          fi
+
+          echo "Pinging $TARGET_URL ..."
+          BODY=$(curl -sS -w "\n%{http_code}" --max-time 25 "$TARGET_URL")
+          CODE=$(echo "$BODY" | tail -n1)
+          echo "HTTP $CODE"
+          echo "$BODY" | head -n -1
+          test "$CODE" -eq 200

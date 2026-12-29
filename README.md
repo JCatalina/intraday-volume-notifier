@@ -95,6 +95,8 @@ gcloud run deploy intraday-volume-notifier \
 | :--- | :--- | :--- |
 | `PORT` / `APP_HOST` | `8080` / `0.0.0.0` | 监听端口与地址（自动兼容平台注入的 `PORT`） |
 | `IVN_DATA_DIR` | `./data` | SQLite 数据目录（存放 `notifier.db`） |
+| `IVN_FIRESTORE_DATABASE` | 空（纯 SQLite） | 填写后自动启用 **Firestore REST + SQLite 双模式**（推荐 Cloud Run 使用，重启/发版不丢配置） |
+| `IVN_FIRESTORE_PROJECT` | 自动读取 | 可选 GCP 项目 ID（在 Cloud Run 上留空自动从 Metadata Server 读取） |
 | `IVN_API_TOKEN` | 空（免密） | 设置后，除 `/api/health` 外所有 `/api/*` 均校验 `X-API-Token` 或 `Authorization: Bearer` |
 | `IVN_POLL_INTERVAL_SEC` | `25` | 盘中交易时段巡检间隔（秒，范围 10–300） |
 | `IVN_OFFHOURS_INTERVAL_SEC` | `600` | 非交易时段保活休眠间隔（秒，范围 60–3600） |

@@ -598,10 +598,13 @@ async function refreshHealthPanel() {
         updateSessionStatus(h.session, h.rss_mb, h.monitor);
         const kpi = document.getElementById("healthKpiGrid");
         if (kpi) {
+            const backendLbl = h.db?.backend === "firestore+sqlite"
+                ? (h.db?.firestore?.hydrated ? "Firestore 云端" : "Firestore 待同步")
+                : `SQLite ${h.db?.db_size_kb ?? 0} KB`;
             kpi.innerHTML = `
                 <div class="kpi-box"><div class="kpi-label">进程常驻内存</div><div class="kpi-val mono">${h.rss_mb ?? "--"} MiB</div></div>
                 <div class="kpi-box"><div class="kpi-label">连续运行 / 巡检轮次</div><div class="kpi-val mono">${Math.round(h.uptime_seconds || 0)}s / ${h.monitor?.cycle_count ?? 0}</div></div>
-                <div class="kpi-box"><div class="kpi-label">SQLite 体积 / 今日告警</div><div class="kpi-val mono">${h.db?.db_size_kb ?? 0} KB / ${h.db?.events_today ?? 0}</div></div>
+                <div class="kpi-box"><div class="kpi-label">存储模式 / 今日告警</div><div class="kpi-val mono">${esc(backendLbl)} / ${h.db?.events_today ?? 0}</div></div>
                 <div class="kpi-box"><div class="kpi-label">在线 SSE / 启用通道</div><div class="kpi-val mono">${h.monitor?.sse_subscribers ?? 0} / ${h.db?.channels_enabled ?? 0}</div></div>
             `;
         }
