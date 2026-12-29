@@ -68,6 +68,8 @@ DEFAULT_RULES: Dict[str, Any] = {
     "global_enabled": True,
     "global_move_pct": 0.45,
     "global_vix_move_pct": 3.0,
+    "digest_enabled": True,
+    "merge_same_symbol_alerts": True,
 }
 
 SUPPORTED_CHANNEL_TYPES = (
@@ -449,6 +451,8 @@ class Storage:
             "global_enabled": (bool, None, None),
             "global_move_pct": (float, 0.1, 5.0),
             "global_vix_move_pct": (float, 0.5, 20.0),
+            "digest_enabled": (bool, None, None),
+            "merge_same_symbol_alerts": (bool, None, None),
         }
         for k, (typ, lo, hi) in bounds.items():
             if k not in patch or patch[k] is None:
@@ -822,6 +826,60 @@ class Storage:
                 retries=0,
             )
 
+    def mute_symbol(self, symbol: str, minutes: int = 60, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        """临时静音指定标的（复用 cooldowns 表，零 schema 迁移，重启不丢失）。"""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            raise ValueError("标的符号不能为空")
+        mins = max(1, min(1440, int(minutes)))
+        ts = time.time() if now_ts is None else float(now_ts)
+        until_ts = ts + mins * 60.0
+        until_str = (now_cn() + timedelta(minutes=mins)).strftime("%Y-%m-%d %H:%M:%S")
+        dk = f"mute:{sym}"
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "INSERT OR REPLACE INTO cooldowns(dedup_key, last_ts, last_time) VALUES (?, ?, ?)",
+                (dk, until_ts, until_str),
+            )
+            conn.commit()
+        if self.sync_client is not None:
+            self.sync_client.set_doc(
+                COLL_COOLDOWNS,
+                cooldown_doc_id(dk),
+                {"dedup_key": dk, "last_ts": until_ts, "last_time": until_str},
+                retries=0,
+            )
+        return {"symbol": sym, "minutes": mins, "until_ts": until_ts, "until_time": until_str}
+
+    def is_symbol_muted(self, symbol: str, now_ts: Optional[float] = None) -> bool:
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return False
+        ts = time.time() if now_ts is None else float(now_ts)
+        dk = f"mute:{sym}"
+        with self._lock:
+            row = self._connect().execute(
+                "SELECT last_ts FROM cooldowns WHERE dedup_key = ?", (dk,)
+            ).fetchone()
+        if row is None:
+            return False
+        return float(row["last_ts"]) > ts
+
+    def unmute_symbol(self, symbol: str) -> bool:
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return False
+        dk = f"mute:{sym}"
+        with self._lock:
+            conn = self._connect()
+            cur = conn.execute("DELETE FROM cooldowns WHERE dedup_key = ?", (dk,))
+            conn.commit()
+            removed = cur.rowcount > 0
+        if removed and self.sync_client is not None:
+            self.sync_client.delete_doc(COLL_COOLDOWNS, cooldown_doc_id(dk), retries=0)
+        return removed
+
     def save_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         now_dt = now_cn()
         ts = float(event.get("created_ts") or time.time())
@@ -897,6 +955,52 @@ class Storage:
                 d["notified_channels"] = list(channels)
                 d["is_simulated"] = bool(d.get("is_simulated"))
                 self.sync_client.set_doc(COLL_EVENTS, str(event_id), d, retries=0)
+
+    def update_event_metrics(self, event_id: int, metrics: Dict[str, Any]) -> None:
+        """更新告警事件的 metrics_json（用于异动后 +5m/+15m/+30m 收益回填）。"""
+        payload_str = json.dumps(metrics if isinstance(metrics, dict) else {}, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE alert_events SET metrics_json = ? WHERE id = ?",
+                (payload_str, int(event_id)),
+            )
+            conn.commit()
+        if self.sync_client is not None:
+            with self._lock:
+                row = self._connect().execute("SELECT * FROM alert_events WHERE id = ?", (int(event_id),)).fetchone()
+            if row is not None:
+                d = dict(row)
+                d.pop("metrics_json", None)
+                d["metrics"] = dict(metrics) if isinstance(metrics, dict) else {}
+                try:
+                    d["notified_channels"] = json.loads(d.get("notified_channels") or "[]")
+                except Exception:
+                    d["notified_channels"] = []
+                d["is_simulated"] = bool(d.get("is_simulated"))
+                self.sync_client.set_doc(COLL_EVENTS, str(event_id), d, retries=0)
+
+    def list_recent_events_for_outcome(self, trade_date: str, limit: int = 120) -> List[Dict[str, Any]]:
+        """拉取当日待回填 +5m/+15m/+30m 后续涨跌幅的非模拟实盘事件。"""
+        with self._lock:
+            rows = self._connect().execute(
+                """
+                SELECT * FROM alert_events
+                WHERE trade_date = ? AND is_simulated = 0 AND scope != 'digest'
+                  AND price IS NOT NULL AND price > 0
+                ORDER BY created_ts DESC, id DESC LIMIT ?
+                """,
+                (str(trade_date)[:10], max(1, min(300, int(limit)))),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["metrics"] = json.loads(d.pop("metrics_json") or "{}")
+            except Exception:
+                d["metrics"] = {}
+            out.append(d)
+        return out
 
     def list_events(
         self,
