@@ -8,6 +8,7 @@ from datetime import datetime
 
 from app.calendar_cn import SH_TZ
 from app.global_radar import (
+    GlobalRadarService,
     compute_global_summary,
     extract_global_anomalies,
     is_global_daytime_window,
@@ -138,6 +139,63 @@ class TestGlobalRadarSummaryAndAnomalies(unittest.TestCase):
         self.assertTrue(is_global_daytime_window(datetime(2026, 12, 29, 10, 30, tzinfo=SH_TZ)))   # 周二白天
         self.assertFalse(is_global_daytime_window(datetime(2026, 12, 29, 22, 0, tzinfo=SH_TZ)))   # 周二夜间
         self.assertFalse(is_global_daytime_window(datetime(2026, 12, 27, 10, 30, tzinfo=SH_TZ)))  # 周日
+
+    def test_anomaly_handles_none_change_pct_and_cache_recomputes_signal(self):
+        payload = {
+            "summary": {"mood_label": "外围中性"},
+            "items": [
+                {
+                    "key": "vix",
+                    "status": "ok",
+                    "price": 16.0,
+                    "change_pct": None,
+                    "bar_ret_pct": 3.5,
+                    "move_15m_pct": 3.5,
+                    "has_volume": False,
+                    "latest_vol_ratio": None,
+                    "quote_date": "2026-12-29",
+                    "quote_time": "10:20:00",
+                },
+            ],
+        }
+        evs = extract_global_anomalies(payload, {"global_enabled": True, "global_vix_move_pct": 3.0})
+        self.assertEqual(len(evs), 1)
+        self.assertIn("日内 --", evs[0]["summary"])
+
+        svc = GlobalRadarService()
+        svc._cache = {
+            "generated_at": "2026-12-29 10:20:00",
+            "is_daytime_window": True,
+            "elapsed_sec": 0.1,
+            "stale": False,
+            "summary": {"mood_label": "外围中性"},
+            "items": [
+                {
+                    "key": "nq_futures",
+                    "status": "ok",
+                    "price": 21500.0,
+                    "change_pct": 0.3,
+                    "bar_ret_pct": 0.4,
+                    "move_15m_pct": 0.4,
+                    "has_volume": True,
+                    "signal": {"code": "calm", "label": "平稳波动", "tone": "neutral", "direction": "neutral"},
+                }
+            ],
+        }
+        import time as _t
+        svc._cache_ts = _t.time()
+        snap_tight = svc.get_snapshot(
+            force=False,
+            now_sh=datetime(2026, 12, 29, 10, 20, tzinfo=SH_TZ),
+            rules={"global_move_pct": 0.35},
+        )
+        self.assertEqual(snap_tight["items"][0]["signal"]["code"], "surge_up")
+        snap_loose = svc.get_snapshot(
+            force=False,
+            now_sh=datetime(2026, 12, 29, 10, 20, tzinfo=SH_TZ),
+            rules={"global_move_pct": 0.8},
+        )
+        self.assertEqual(snap_loose["items"][0]["signal"]["code"], "calm")
 
 
 if __name__ == "__main__":

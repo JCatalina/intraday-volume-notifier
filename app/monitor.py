@@ -341,6 +341,7 @@ class MonitorService:
                         "stale": True,
                         "summary": {
                             "summary_line": "外围风向：数据暂不可用（外围数据暂缺）",
+                            "parts_text": "纳指期 -- · VIX -- · 韩国KOSPI -- · 恒生科技 --",
                             "mood_code": "unavailable",
                             "mood_label": "外围数据暂缺",
                             "mood_tone": "neutral",

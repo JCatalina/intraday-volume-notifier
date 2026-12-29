@@ -408,6 +408,8 @@ def extract_global_anomalies(global_payload: Dict[str, Any], rules: Dict[str, An
         vr = it.get("latest_vol_ratio")
         vr_note = f"，同时段量比 {vr:.2f}x" if (it.get("has_volume") and vr is not None) else "（仅价格监测）"
         sev = "critical" if abs(move_val) >= thr_5m * 2.0 else "warn"
+        chg_val = _f(it.get("change_pct"))
+        chg_txt = f"{chg_val:+.2f}%" if chg_val is not None else "--"
 
         events.append({
             "event_key": f"global:{meta['key']}:global_move:{sig['direction']}",
@@ -422,7 +424,7 @@ def extract_global_anomalies(global_payload: Dict[str, Any], rules: Dict[str, An
             "title": f"{meta['name']} {sig['label']} ({move_val:+.2f}%)",
             "summary": (
                 f"外围联动监测：{meta['name']} {window_lbl} 变动 {move_val:+.2f}%，"
-                f"现价 {it.get('price')}（日内 {it.get('change_pct', 0.0):+.2f}%）{vr_note}。"
+                f"现价 {it.get('price')}（日内 {chg_txt}）{vr_note}。"
                 f"当前外围总评：{global_payload.get('summary', {}).get('mood_label', '外围中性')}。"
             ),
             "price": it.get("price"),
@@ -505,7 +507,21 @@ class GlobalRadarService:
         ttl = 60.0 if is_daytime else 600.0
         with self._lock:
             if not force and self._cache is not None and (time.time() - self._cache_ts) < ttl:
-                return self._cache
+                cached = self._cache
+                if rules:
+                    refreshed_items = []
+                    for it in cached.get("items") or []:
+                        meta = GLOBAL_META_MAP.get(it.get("key") or "")
+                        if meta:
+                            it_copy = dict(it)
+                            it_copy["signal"] = _evaluate_item_signal(meta, it_copy, rules)
+                            refreshed_items.append(it_copy)
+                        else:
+                            refreshed_items.append(it)
+                    out = dict(cached)
+                    out["items"] = refreshed_items
+                    return out
+                return cached
 
         t0 = time.monotonic()
         domestic = self._fetch_domestic_quotes()
