@@ -8,6 +8,7 @@ const state = {
     selectedPulseSym: "sh000001",
     selectedStockCode: null,
     pulseData: null,
+    globalData: null,
     watchlist: [],
     radar: { items: [], hit_count: 0 },
     events: [],
@@ -140,6 +141,92 @@ function updateSessionStatus(session, rssMb, monitor) {
             foot.textContent = `最近巡检：${monitor.last_scan_at}（耗时 ${monitor.last_scan_elapsed_sec ?? "--"}s · 第 ${monitor.cycle_count ?? 0} 轮）`;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 视图 1：外围风向小卡片（白天时段：纳指期货 / VIX / 韩国KOSPI / 恒生科技）
+// ---------------------------------------------------------------------------
+function buildSparklineSvg(values, colorHex) {
+    const nums = (values || []).map(Number).filter((n) => Number.isFinite(n));
+    if (nums.length < 2) {
+        return `<svg class="global-spark" viewBox="0 0 68 22" aria-hidden="true"><line x1="2" y1="11" x2="66" y2="11" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="2 2"/></svg>`;
+    }
+    const minV = Math.min(...nums);
+    const maxV = Math.max(...nums);
+    const span = maxV - minV || 1;
+    const pts = nums
+        .map((v, i) => {
+            const x = (2 + (i / (nums.length - 1)) * 64).toFixed(1);
+            const y = (19 - ((v - minV) / span) * 16).toFixed(1);
+            return `${x},${y}`;
+        })
+        .join(" ");
+    return `<svg class="global-spark" viewBox="0 0 68 22" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="${colorHex}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+
+function renderGlobalSection() {
+    const data = state.globalData;
+    const lineEl = document.getElementById("globalSummaryLine");
+    const moodEl = document.getElementById("globalMoodBadge");
+    const metaEl = document.getElementById("globalMetaSubtitle");
+    const grid = document.getElementById("globalOverviewGrid");
+    if (!grid) return;
+
+    if (!data || !Array.isArray(data.items) || !data.items.length) {
+        if (lineEl) lineEl.textContent = "外围风向：纳指期 -- · VIX -- · 韩国KOSPI -- · 恒生科技 --";
+        if (moodEl) {
+            moodEl.textContent = "待采集";
+            moodEl.className = "pulse-verdict-tag tone-neutral";
+        }
+        grid.innerHTML = `<div class="empty-state" style="grid-column:1 / -1;padding:12px;">等待外围行情数据加载…</div>`;
+        return;
+    }
+
+    const summ = data.summary || {};
+    if (lineEl) lineEl.textContent = `外围风向：${summ.parts_text || "--"}`;
+    if (moodEl) {
+        moodEl.textContent = summ.mood_label || "外围中性";
+        moodEl.className = `pulse-verdict-tag tone-${esc(summ.mood_tone || "neutral")}`;
+    }
+    if (metaEl) {
+        const winTxt = data.is_daytime_window ? "白天监测中" : "盘后/非白天";
+        const staleTxt = data.stale ? " · 缓存" : "";
+        const timeTxt = (data.generated_at || "").slice(11, 16) || "--";
+        metaEl.textContent = `${winTxt} · ${timeTxt}${staleTxt}`;
+    }
+
+    grid.innerHTML = data.items
+        .map((it) => {
+            const isVix = !!it.is_inverse;
+            const chg = it.change_pct;
+            const pctCls = chg == null ? "muted" : (isVix ? (chg <= 0 ? "down" : "up") : (chg >= 0 ? "up" : "down"));
+            const strokeHex = chg == null ? "#94a3b8" : (isVix ? (chg >= 0 ? "#dc2626" : "#16a34a") : (chg >= 0 ? "#dc2626" : "#16a34a"));
+            const sig = it.signal || {};
+            const isAlert = ["surge_up", "surge_down", "vix_spike", "vix_cool"].includes(sig.code);
+            const alertCls = isAlert ? (sig.tone === "bull" ? "is-alert-up" : "is-alert-down") : "";
+            const pxTxt = it.price != null ? fmtNum(it.price, 2) : "—";
+            const moveTxt = it.bar_ret_pct || it.move_15m_pct
+                ? `5m ${fmtPct(it.bar_ret_pct)} · 15m ${fmtPct(it.move_15m_pct)}`
+                : (it.quote_time ? `${it.quote_time.slice(0, 5)} 快照` : "—");
+            const volHint = it.has_volume && it.latest_vol_ratio != null ? `量${fmtRatio(it.latest_vol_ratio)}` : "";
+            const sigTxt = `${sig.label || "平稳"}${volHint ? `·${volHint}` : ""}`;
+            return `
+                <div class="global-item ${alertCls}" title="${esc(it.name)}（${esc(it.role || "")}）· 来源: ${esc(it.quote_source || "")}">
+                    <div class="global-item-top">
+                        <span class="global-item-name">${esc(it.short || it.name)}</span>
+                        <span class="global-item-pct mono ${pctCls}">${fmtPct(chg)}</span>
+                    </div>
+                    <div class="global-item-mid">
+                        <span class="global-item-price mono">${pxTxt}</span>
+                        ${buildSparklineSvg(it.spark, strokeHex)}
+                    </div>
+                    <div class="global-item-foot mono">
+                        <span>${esc(moveTxt)}</span>
+                        <span class="global-sig-pill tone-${esc(sig.tone || "neutral")}">${esc(sigTxt)}</span>
+                    </div>
+                </div>`;
+        })
+        .join("");
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +606,9 @@ function fillRulesForm(r) {
     setCheck("ruleQuietNonTrading", r.quiet_non_trading);
     setVal("ruleCooldown", r.cooldown_minutes);
     setVal("rulePollSec", r.poll_interval_sec);
+    setCheck("ruleGlobalEnabled", r.global_enabled ?? true);
+    setVal("ruleGlobalMovePct", r.global_move_pct ?? 0.45);
+    setVal("ruleGlobalVixMovePct", r.global_vix_move_pct ?? 3.0);
 }
 
 function renderChannelsList() {
@@ -651,10 +741,12 @@ async function refreshOverview() {
         const d = res.data || {};
         updateSessionStatus(d.session, d.monitor?.rss_mb, d.monitor);
         state.pulseData = d.pulse;
+        state.globalData = d.global;
         state.watchlist = d.watchlist || [];
         state.radar = d.radar || { items: [] };
         state.events = d.recent_events || [];
         state.rules = d.rules || {};
+        renderGlobalSection();
         renderPulseSection();
         renderEventsFeed();
         renderWatchlistTable();
@@ -834,6 +926,20 @@ function bindEvents() {
         }
     });
 
+    document.getElementById("btnRefreshGlobal")?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+            const res = await apiJson("/api/global?force=true");
+            state.globalData = res.data;
+            renderGlobalSection();
+        } catch (err) {
+            showToast("刷新外围失败", err.message, "down");
+        } finally {
+            btn.disabled = false;
+        }
+    });
+
     document.getElementById("btnRefreshPulse")?.addEventListener("click", async () => {
         try {
             const res = await apiJson("/api/pulse?force=true");
@@ -968,6 +1074,9 @@ function bindEvents() {
                     quiet_non_trading: chk("ruleQuietNonTrading"),
                     cooldown_minutes: num("ruleCooldown"),
                     poll_interval_sec: num("rulePollSec"),
+                    global_enabled: chk("ruleGlobalEnabled"),
+                    global_move_pct: num("ruleGlobalMovePct"),
+                    global_vix_move_pct: num("ruleGlobalVixMovePct"),
                 }),
             });
             state.rules = res.data;
