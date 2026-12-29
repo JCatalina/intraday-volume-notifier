@@ -85,7 +85,9 @@ class TestGlobalRadarSummaryAndAnomalies(unittest.TestCase):
     def test_summary_line_format_warm(self):
         items = [
             {"key": "nq_futures", "status": "ok", "price": 28240.0, "change_pct": 0.15},
+            {"key": "a50", "status": "ok", "price": 12650.0, "change_pct": 0.62},
             {"key": "vix", "status": "ok", "price": 15.4, "change_pct": -1.2},
+            {"key": "usdcnh", "status": "ok", "price": 6.6738, "change_pct": -0.22},
             {"key": "kospi", "status": "ok", "price": 5238.44, "change_pct": 1.93},
             {"key": "hstech", "status": "ok", "price": 3525.0, "change_pct": 1.03},
         ]
@@ -93,7 +95,7 @@ class TestGlobalRadarSummaryAndAnomalies(unittest.TestCase):
         self.assertEqual(s["mood_label"], "外围偏暖")
         self.assertEqual(
             s["summary_line"],
-            "外围风向：纳指期 +0.15% · VIX 15.4 · 韩国KOSPI +1.93% · 恒生科技 +1.03%（外围偏暖）",
+            "外围风向：纳指期 +0.15% · 富时A50 +0.62% · VIX 15.4 · 离岸RMB 6.6738 · 韩国KOSPI +1.93% · 恒生科技 +1.03%（外围偏暖）",
         )
 
     def test_vix_inverse_and_price_only_anomalies(self):

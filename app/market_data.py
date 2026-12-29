@@ -276,6 +276,52 @@ def parse_tencent_minute_rows(
     return bars, round(float(pc), 3)
 
 
+
+def parse_qq_breadth_response(text: str) -> Optional[Dict[str, int]]:
+    """解析腾讯 qt.gtimg.cn/q=bkqtRank_A_sh,bkqtRank_A_sz 的沪深两市涨跌家数。"""
+    if not text:
+        return None
+    up = flat = down = total = 0
+    matched = 0
+    for key in ("bkqtRank_A_sh", "bkqtRank_A_sz"):
+        m = re.search(rf'v_{key}="([^"]+)"', text)
+        if not m:
+            continue
+        parts = m.group(1).split("~")
+        if len(parts) < 6:
+            continue
+        try:
+            u = int(float(parts[2]))
+            fl = int(float(parts[3]))
+            d = int(float(parts[4]))
+            tot = int(float(parts[5]))
+        except (TypeError, ValueError):
+            continue
+        up += max(0, u)
+        flat += max(0, fl)
+        down += max(0, d)
+        total += max(0, tot)
+        matched += 1
+    if matched == 0 or total <= 0:
+        return None
+    return {"up": up, "flat": flat, "down": down, "total": total}
+
+
+def _is_limit_move(code_raw: str, name: str, pct: float, *, is_up: bool) -> bool:
+    """按板块涨跌停板幅度判定涨停/跌停（北交所 30%、双创 20%、ST 5%、主板 10%）。"""
+    c = str(code_raw or "").strip().lower()
+    nm = str(name or "").upper()
+    if c.startswith("bj"):
+        thr = 29.5
+    elif c.startswith(("sz30", "sh68")):
+        thr = 19.5
+    elif "ST" in nm:
+        thr = 4.8
+    else:
+        thr = 9.8
+    return pct >= thr if is_up else pct <= -thr
+
+
 class MarketDataAdapter:
     """面向腾讯主源 + 新浪回退的超轻量行情数据访问层（带受限 LRU 缓存）。"""
 
@@ -286,6 +332,7 @@ class MarketDataAdapter:
         self._daily_vol_cache: "OrderedDict[str, Tuple[str, float]]" = OrderedDict()  # code -> (trade_date, avg5_shares)
         self._minute_cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
         self._radar_pool_cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._breadth_cache: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
 
     def fetch_batch_quotes(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
         """批量拉取腾讯实时快照（每批 60 只，1~2 次请求覆盖全部盯盘池）。"""
@@ -512,5 +559,71 @@ class MarketDataAdapter:
                 self._radar_pool_cache = (now_ts, merged)
         return merged
 
+
+    def fetch_market_breadth(self, ttl_sec: float = 45.0) -> Optional[Dict[str, Any]]:
+        """
+        获取全 A 股涨跌平家数及涨跌停统计（复用腾讯行情域名，零新增重依赖）。
+        """
+        now_ts = time.time()
+        with self._lock:
+            if self._breadth_cache[1] is not None and (now_ts - self._breadth_cache[0]) < ttl_sec:
+                return dict(self._breadth_cache[1])
+
+        counts: Optional[Dict[str, int]] = None
+        try:
+            resp = http_client.get(
+                "https://qt.gtimg.cn/q=bkqtRank_A_sh,bkqtRank_A_sz",
+                headers=HEADERS_QQ,
+                timeout=(2.5, 4.5),
+                retries=0,
+            )
+            resp.encoding = "gbk"
+            counts = parse_qq_breadth_response(resp.text)
+        except Exception as exc:
+            logger.debug("Fetch QQ market breadth failed: %s", exc)
+
+        if counts is None:
+            with self._lock:
+                return dict(self._breadth_cache[1]) if self._breadth_cache[1] is not None else None
+
+        limit_up: Optional[int] = None
+        limit_down: Optional[int] = None
+        for direct, count_lim, is_up in (("down", 120, True), ("up", 60, False)):
+            try:
+                url = (
+                    "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList"
+                    f"?_appver=11.17.0&board_code=aStock&sort_type=priceRatio&direct={direct}&offset=0&count={count_lim}"
+                )
+                r = http_client.get(url, headers=HEADERS_QQ, timeout=(2.5, 4.5), retries=0)
+                if r.status_code == 200:
+                    js = r.json()
+                    rows = (js.get("data") or {}).get("rank_list") or []
+                    hit = 0
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        pct = _f(row.get("zdf"))
+                        if pct is None:
+                            continue
+                        if _is_limit_move(str(row.get("code") or ""), str(row.get("name") or ""), pct, is_up=is_up):
+                            hit += 1
+                    if is_up:
+                        limit_up = hit
+                    else:
+                        limit_down = hit
+            except Exception as exc:
+                logger.debug("Fetch QQ limit %s failed: %s", "up" if is_up else "down", exc)
+
+        tot = max(1, counts["total"])
+        result: Dict[str, Any] = {
+            **counts,
+            "up_ratio_pct": round(counts["up"] / tot * 100.0, 1),
+            "limit_up": limit_up,
+            "limit_down": limit_down,
+            "updated_at": now_cn().strftime("%H:%M:%S"),
+        }
+        with self._lock:
+            self._breadth_cache = (now_ts, result)
+        return dict(result)
 
 market_data = MarketDataAdapter()
