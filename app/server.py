@@ -78,6 +78,16 @@ class SimulateAlertBody(BaseModel):
     dispatch_external: bool = False
 
 
+class DigestSendBody(BaseModel):
+    slot: Optional[str] = None
+    dispatch_external: bool = True
+
+
+class MuteSymbolBody(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=24)
+    minutes: int = Field(60, ge=1, le=1440)
+
+
 def create_app(
     *,
     storage: Optional[Storage] = None,
@@ -156,6 +166,7 @@ def create_app(
                 "db": db.stats(),
                 "rules": db.get_rules(),
                 "pulse": mon.get_pulse_snapshot(force=False),
+                "breadth": mon.get_breadth_snapshot(force=False),
                 "global": mon.get_global_snapshot(force=False),
                 "watchlist": mon.get_watchlist_snapshots(),
                 "radar": mon.get_radar_snapshot(),
@@ -231,6 +242,8 @@ def create_app(
                 "bars": bars,
                 "spike_ratio_threshold": spike_thr,
                 "min_amount_wan_threshold": min_amt,
+                "defense_price": watch_item.get("defense_price"),
+                "target_price": watch_item.get("target_price"),
                 "spike_count": sum(1 for b in bars if b.get("anomaly") is not None),
             },
         }
@@ -269,8 +282,9 @@ def create_app(
         rows = db.list_events(limit=limit)
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["ID", "日期", "时间", "来源", "代码", "名称", "规则", "方向", "级别", "价格", "涨跌幅%", "量比", "成交额(万)", "标题", "详情"])
+        writer.writerow(["ID", "日期", "时间", "来源", "代码", "名称", "规则", "方向", "级别", "价格", "涨跌幅%", "量比", "成交额(万)", "+5m涨跌%", "+15m涨跌%", "+30m涨跌%", "标题", "详情"])
         for r in rows:
+            outcomes = ((r.get("metrics") or {}).get("outcomes") or {}) if isinstance(r.get("metrics"), dict) else {}
             writer.writerow([
                 r.get("id"),
                 r.get("trade_date"),
@@ -285,6 +299,9 @@ def create_app(
                 r.get("change_pct"),
                 r.get("vol_ratio"),
                 r.get("amount_wan"),
+                outcomes.get("ret_5m"),
+                outcomes.get("ret_15m"),
+                outcomes.get("ret_30m"),
                 r.get("title"),
                 r.get("summary"),
             ])
@@ -313,6 +330,19 @@ def create_app(
             dispatch_external=bool(body.dispatch_external),
         )
         return {"status": "success", "data": ev}
+
+    @app.post("/api/digest/send", tags=["monitor"])
+    def send_digest_now(body: DigestSendBody = DigestSendBody()):
+        ev = mon.send_digest(slot=body.slot, dispatch_external=bool(body.dispatch_external))
+        return {"status": "success", "data": ev}
+
+    @app.post("/api/alerts/mute", tags=["events"])
+    def mute_alert_symbol(body: MuteSymbolBody):
+        try:
+            info = db.mute_symbol(body.symbol, minutes=body.minutes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"status": "success", "data": info}
 
     # ------------------------------------------------------------------
     # 规则配置

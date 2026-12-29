@@ -266,9 +266,22 @@ export function renderMinuteChart(canvas, payload, onHoverBar) {
 
         const prices = bars.map((b) => Number(b.price));
         const vwaps = bars.map((b) => Number(b.vwap || b.price));
+        const rawDef = Number(payload.defense_price);
+        const rawTgt = Number(payload.target_price);
+        const defensePrice = Number.isFinite(rawDef) && rawDef > 0 ? rawDef : null;
+        const targetPrice = Number.isFinite(rawTgt) && rawTgt > 0 ? rawTgt : null;
+        const extraDevs = [];
+        // 若防守价/目标价落在昨收 ±12% 以内，自动扩展纵轴将其纳入画布视野
+        if (defensePrice !== null && Math.abs(defensePrice - prevClose) <= prevClose * 0.12) {
+            extraDevs.push(Math.abs(defensePrice - prevClose));
+        }
+        if (targetPrice !== null && Math.abs(targetPrice - prevClose) <= prevClose * 0.12) {
+            extraDevs.push(Math.abs(targetPrice - prevClose));
+        }
         const maxDev = Math.max(
             ...prices.map((p) => Math.abs(p - prevClose)),
             ...vwaps.map((v) => Math.abs(v - prevClose)),
+            ...extraDevs,
             prevClose * 0.006,
             0.02
         );
@@ -310,6 +323,39 @@ export function renderMinuteChart(canvas, payload, onHoverBar) {
         ctx.lineTo(width - pad.right, yPrev);
         ctx.stroke();
         ctx.restore();
+
+        // 防守价与目标价水平虚线及距现价百分比标注
+        const latestPrice = prices[prices.length - 1] || prevClose;
+        const drawGuideLine = (level, labelPrefix, colorHex) => {
+            if (level === null || !Number.isFinite(level) || level <= 0) return;
+            const distPct = latestPrice > 0 ? ((level / latestPrice - 1) * 100) : 0;
+            const distTxt = `${distPct >= 0 ? "+" : ""}${distPct.toFixed(1)}%`;
+            const inRange = level >= pLo && level <= pHi;
+            const y = inRange ? yPrice(level) : (level > pHi ? pad.top + 6 : pad.top + topH - 6);
+            ctx.save();
+            ctx.setLineDash(inRange ? [5, 3] : [2, 3]);
+            ctx.strokeStyle = colorHex;
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.moveTo(pad.left, y);
+            ctx.lineTo(width - pad.right, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+            const txt = `${labelPrefix} ${level.toFixed(2)} (${distTxt})${inRange ? "" : level > pHi ? " ↑" : " ↓"}`;
+            const tw = ctx.measureText(txt).width + 8;
+            const bx = width - pad.right - tw - 2;
+            const by = Math.max(pad.top + 1, Math.min(pad.top + topH - 15, y - 7));
+            ctx.fillStyle = "rgba(255,255,255,0.90)";
+            ctx.fillRect(bx, by, tw, 14);
+            ctx.fillStyle = colorHex;
+            ctx.textAlign = "right";
+            ctx.textBaseline = "middle";
+            ctx.fillText(txt, width - pad.right - 6, by + 7);
+            ctx.restore();
+        };
+        drawGuideLine(targetPrice, "目标", COLORS.expandUp);
+        drawGuideLine(defensePrice, "防守", COLORS.expandDown);
 
         // VWAP 均价线
         ctx.beginPath();
