@@ -647,12 +647,16 @@
     font-size: 12px;
     font-weight: 600;
     color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
 }
 
 .field-check {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     font-size: 13px;
     font-weight: 600;
     color: var(--text-primary);
@@ -664,6 +668,101 @@
     width: 15px;
     height: 15px;
     accent-color: var(--accent);
+    flex-shrink: 0;
+}
+
+.field-check-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+/* 指标悬浮说明徽标（纯 CSS，免 JS 依赖，支持鼠标悬浮与键盘聚焦） */
+.help-tip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: help;
+    flex-shrink: 0;
+    transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+    outline: none;
+}
+
+.help-tip:hover,
+.help-tip:focus-visible {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+}
+
+.help-tip::after {
+    content: attr(data-tip);
+    position: absolute;
+    left: -6px;
+    bottom: calc(100% + 8px);
+    width: 260px;
+    max-width: min(260px, 76vw);
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: #1e293b;
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.5;
+    letter-spacing: 0;
+    text-align: left;
+    white-space: normal;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24);
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(4px);
+    transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+    pointer-events: none;
+    z-index: 80;
+}
+
+.help-tip::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 2px);
+    transform: translateX(-50%);
+    border: 5px solid transparent;
+    border-top-color: #1e293b;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 0.14s ease, visibility 0.14s ease;
+    pointer-events: none;
+    z-index: 81;
+}
+
+.help-tip.help-tip-right::after {
+    left: auto;
+    right: -6px;
+}
+
+.help-tip:hover::after,
+.help-tip:focus-visible::after,
+.help-tip:hover::before,
+.help-tip:focus-visible::before {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+}
+
+.help-tip:hover::before,
+.help-tip:focus-visible::before {
+    transform: translateX(-50%);
 }
 
 .channel-list {

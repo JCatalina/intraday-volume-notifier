@@ -59,4 +59,11 @@ assert(html.includes("客观监测"), "Footer must clearly state objective monit
 assert(appJs.includes("function esc("), "app.js must escape dynamic strings before innerHTML");
 assert(appJs.includes("minuteReqSeq"), "app.js must guard async minute chart loads with a request sequence token");
 
-console.log(`Frontend contract checks passed! (${new Set(jsGetById).size} DOM IDs verified, zero CDN, zero hype wording)`);
+// 7. 校验告警规则表单的 19 项指标与开关均配备鼠标悬浮说明徽标
+const tipMatches = [...html.matchAll(/class="help-tip[^"]*"[^>]*data-tip="([^"]+)"/g)];
+assert.strictEqual(tipMatches.length, 19, `Expected 19 rule hover tooltips, got ${tipMatches.length}`);
+for (const [, text] of tipMatches) {
+    assert(text.length >= 16, `Tooltip text too short: ${text}`);
+}
+
+console.log(`Frontend contract checks passed! (${new Set(jsGetById).size} DOM IDs, ${tipMatches.length} hover tips verified, zero CDN, zero hype wording)`);

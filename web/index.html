@@ -7,7 +7,7 @@
     <meta name="description" content="专为 1 vCPU / 512 MiB 轻量化环境打造的 A 股分时成交量异动监测与多通道实时通知系统。">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpolyline points='27 16 22 16 19 25 13 7 10 16 5 16' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/static/styles/tokens.css?v=1.0.0">
-    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.0">
+    <link rel="stylesheet" href="/static/styles/app.css?v=1.0.4">
 </head>
 <body>
     <header class="app-header">
@@ -221,73 +221,132 @@
                     <div class="card-header">
                         <div>
                             <h2 class="card-title">分时异动告警规则</h2>
-                            <span class="card-subtitle">调整阈值后保存即实时生效，已落库至 SQLite</span>
+                            <span class="card-subtitle">调整阈值后保存即实时生效 · 鼠标悬浮 <strong>?</strong> 查看指标说明与建议值</span>
                         </div>
                     </div>
                     <form id="rulesForm">
                         <div class="rule-section-title">1. 大盘五指数 5m 去 U 脉搏</div>
-                        <label class="field-check"><input type="checkbox" id="ruleIndexEnabled"> 启用五指数 5m 放量异动通知</label>
+                        <label class="field-check">
+                            <input type="checkbox" id="ruleIndexEnabled">
+                            <span class="field-check-text">启用五指数 5m 放量异动通知
+                                <span class="help-tip" tabindex="0" data-tip="监控上证、深成、创业板、科创50、中证1000 五大指数的 5 分钟量价异动。开启后，当任意指数最新一根 5m K 线同时达到下方「量比」和「涨跌幅」门槛时发出告警。" aria-label="五指数开关说明">?</span>
+                            </span>
+                        </label>
                         <div class="form-grid">
                             <div class="field">
-                                <label for="ruleIndexRatio">5m 同时段量比阈值 (倍)</label>
+                                <label for="ruleIndexRatio">5m 同时段量比阈值 (倍)
+                                    <span class="help-tip" tabindex="0" data-tip="当前 5m 成交量 ÷ 近 3–6 个完整交易日「同时段」成交量中位数（去除早盘/尾盘自然 U 型偏差）。09:35 首根未收盘与开槽 <60s 不计算防失真。建议 1.3–2.0；越小通知越频繁。" aria-label="5m量比说明">?</span>
+                                </label>
                                 <input type="number" step="0.05" min="1.1" max="6" class="text-input mono" id="ruleIndexRatio">
                             </div>
                             <div class="field">
-                                <label for="ruleIndexMinRet">单根 5m 最小涨跌幅 (%)</label>
+                                <label for="ruleIndexMinRet">单根 5m 最小涨跌幅 (%)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="该根 5m K 线涨跌幅绝对值至少达到此值（如 0.15 表示涨 ≥ +0.15% 或跌 ≤ -0.15%），用于过滤原地横盘放量噪音。建议 0.12–0.30%。" aria-label="5m最小涨跌幅说明">?</span>
+                                </label>
                                 <input type="number" step="0.05" min="0.02" max="5" class="text-input mono" id="ruleIndexMinRet">
                             </div>
                         </div>
 
                         <div class="rule-section-title">2. 自选个股 1m / 3m / 全日异动</div>
                         <div class="form-grid">
-                            <label class="field-check"><input type="checkbox" id="ruleMinEnabled"> 1m 突发放量脉冲</label>
-                            <label class="field-check"><input type="checkbox" id="ruleRapidEnabled"> 3m 急拉/急跌带量</label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleMinEnabled">
+                                <span class="field-check-text">1m 突发放量脉冲
+                                    <span class="help-tip" tabindex="0" data-tip="监测自选股单分钟突然爆量（自动排除 09:30 开盘集合竞价首分钟，防止误报）。需同时满足下方「1m 量比阈值」和「1m 最低成交额」才会触发。" aria-label="1m突发放量说明">?</span>
+                                </span>
+                            </label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleRapidEnabled">
+                                <span class="field-check-text">3m 急拉/急跌带量
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="监测连续 3 分钟内的快速拉升或跳水，并要求伴随同步放量，帮助区分「真资金急拉/急杀」和「无量虚波动」。" aria-label="3m急拉急跌说明">?</span>
+                                </span>
+                            </label>
                             <div class="field">
-                                <label for="ruleMinRatio">1m 量比阈值 (倍)</label>
+                                <label for="ruleMinRatio">1m 量比阈值 (倍)
+                                    <span class="help-tip" tabindex="0" data-tip="当前 1 分钟成交量 ÷ 日内前 30 分钟非零成交量中位数（至少累计 5 根历史分钟线才启用，严格因果无未来函数）。稳健建议 3.0–4.5，灵敏盯盘可用 2.0–2.5。" aria-label="1m量比说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="1.5" max="15" class="text-input mono" id="ruleMinRatio">
                             </div>
                             <div class="field">
-                                <label for="ruleMinAmtWan">1m 最低成交额 (万元)</label>
+                                <label for="ruleMinAmtWan">1m 最低成交额 (万元)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="单分钟成交额下限（万元），同时作用于 1m 脉冲、3m 急拉急跌与穿 VWAP 规则，用于过滤冷门股几万元就倍量的微单噪音。大市值权重建议 500–1500，中小票建议 100–300。" aria-label="1m最低成交额说明">?</span>
+                                </label>
                                 <input type="number" step="50" min="10" max="50000" class="text-input mono" id="ruleMinAmtWan">
                             </div>
                             <div class="field">
-                                <label for="ruleRapidPct">3m 价格变动门槛 (%)</label>
+                                <label for="ruleRapidPct">3m 价格变动门槛 (%)
+                                    <span class="help-tip" tabindex="0" data-tip="最近 3 分钟累计涨跌幅绝对值门槛（如 1.5 表示 3 分钟内涨 ≥ +1.5% 或跌 ≤ -1.5%）。低波权重股可设 1.0%，高弹性成长股建议 1.5%–2.5%。" aria-label="3m价格变动说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="0.5" max="9" class="text-input mono" id="ruleRapidPct">
                             </div>
                             <div class="field">
-                                <label for="ruleRapidVol">3m 同步均量比 (倍)</label>
+                                <label for="ruleRapidVol">3m 同步均量比 (倍)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="最近 3 分钟的 1m 量比平均值至少达到此倍数（且 3m 累计成交额 ≥ 上方 1m 最低成交额），才会判定为带量急拉/急跌。建议 1.5–2.5。" aria-label="3m同步均量比说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="1.1" max="10" class="text-input mono" id="ruleRapidVol">
                             </div>
-                            <label class="field-check"><input type="checkbox" id="ruleDailyEnabled"> 去 U 全日折算倍量</label>
-                            <label class="field-check"><input type="checkbox" id="ruleVwapEnabled"> 放量穿越均价线</label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleDailyEnabled">
+                                <span class="field-check-text">去 U 全日折算倍量
+                                    <span class="help-tip" tabindex="0" data-tip="盘中按 A 股去 U 型日内累计成交进度曲线（如开盘 60 分钟约占全天 37%）折算全日成交量，并与前 5 个已完成交易日均量（不含当日）对比。开盘前 5 分钟自动抑制误报。" aria-label="全日折算倍量说明">?</span>
+                                </span>
+                            </label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleVwapEnabled">
+                                <span class="field-check-text">放量穿越均价线
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="监测现价从当日官方 VWAP 均价线下方放量站上、或从上方放量跌破（穿越幅度 ≥ 0.1%），适合观察日内分时强弱切换点。" aria-label="放量穿均价线说明">?</span>
+                                </span>
+                            </label>
                             <div class="field">
-                                <label for="ruleDailyRatio">全日折算量比 (倍)</label>
+                                <label for="ruleDailyRatio">全日折算量比 (倍)
+                                    <span class="help-tip" tabindex="0" data-tip="折算全日预期成交量 ÷ 前 5 日均量达到此倍数（且当日累计成交额 ≥ 1 亿）时触发。2.0 表示按当前节奏预计全天成交翻倍；常用区间 1.8–2.5。" aria-label="全日折算量比说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="1.2" max="10" class="text-input mono" id="ruleDailyRatio">
                             </div>
                             <div class="field">
-                                <label for="ruleVwapRatio">穿 VWAP 1m 量比 (倍)</label>
+                                <label for="ruleVwapRatio">穿 VWAP 1m 量比 (倍)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="穿越均价线当根分钟的 1m 量比门槛，用来避免股价在均价线附近缩量来回震荡反复刷屏。建议 1.8–3.0。" aria-label="穿VWAP量比说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="1.2" max="10" class="text-input mono" id="ruleVwapRatio">
                             </div>
                         </div>
 
                         <div class="rule-section-title">3. 活跃雷达、冷却与调度节律</div>
                         <div class="form-grid">
-                            <label class="field-check"><input type="checkbox" id="ruleRadarEnabled"> 活跃 TOP 60 雷达告警</label>
-                            <label class="field-check"><input type="checkbox" id="ruleQuietNonTrading"> 非交易时段自动静默</label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleRadarEnabled">
+                                <span class="field-check-text">活跃 TOP 60 雷达告警
+                                    <span class="help-tip" tabindex="0" data-tip="扫描全 A 股成交额前 60 的活跃股（排除 ST/退市/北交所）。开启后，雷达命中且量比 ≥ 门槛 × 1.25 的股票会推送提醒（每轮最多 5 条防刷屏）。" aria-label="活跃雷达开关说明">?</span>
+                                </span>
+                            </label>
+                            <label class="field-check">
+                                <input type="checkbox" id="ruleQuietNonTrading">
+                                <span class="field-check-text">非交易时段自动静默
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="强烈建议开启：仅在盘中交易时段（09:30–11:30、13:00–15:00）推送新异动，午休、盘后、周末与法定节假日不发打扰通知。" aria-label="非交易时段静默说明">?</span>
+                                </span>
+                            </label>
                             <div class="field">
-                                <label for="ruleRadarRatio">雷达放量门槛 (倍)</label>
+                                <label for="ruleRadarRatio">雷达放量门槛 (倍)
+                                    <span class="help-tip" tabindex="0" data-tip="活跃雷达表格中标记「放量命中」的量比门槛（默认 2.2x；触发外部推送通知要求 ≥ 门槛 × 1.25，即默认 2.75x）。建议 2.0–3.0。" aria-label="雷达放量门槛说明">?</span>
+                                </label>
                                 <input type="number" step="0.1" min="1.2" max="10" class="text-input mono" id="ruleRadarRatio">
                             </div>
                             <div class="field">
-                                <label for="ruleRadarAmtYi">雷达最低成交额 (亿元)</label>
+                                <label for="ruleRadarAmtYi">雷达最低成交额 (亿元)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="活跃雷达中累计成交额下限（亿元），用于聚焦资金主线、排除低流动性小票。建议 3–10 亿。" aria-label="雷达最低成交额说明">?</span>
+                                </label>
                                 <input type="number" step="0.5" min="0.5" max="200" class="text-input mono" id="ruleRadarAmtYi">
                             </div>
                             <div class="field">
-                                <label for="ruleCooldown">同规则冷却时间 (分钟)</label>
+                                <label for="ruleCooldown">同规则冷却时间 (分钟)
+                                    <span class="help-tip" tabindex="0" data-tip="同一只股票、同一条规则、同一方向触发后，在此分钟数内不会重复发通知（已持久化至数据库，重启不丢）。嫌消息多调到 30–60，想紧盯调到 5–10。" aria-label="冷却时间说明">?</span>
+                                </label>
                                 <input type="number" step="1" min="1" max="240" class="text-input mono" id="ruleCooldown">
                             </div>
                             <div class="field">
-                                <label for="rulePollSec">盘中巡检间隔 (秒)</label>
+                                <label for="rulePollSec">盘中巡检间隔 (秒)
+                                    <span class="help-tip help-tip-right" tabindex="0" data-tip="盘中后台自动扫描一次全套数据的间隔秒数（范围 10–300）。越短越实时，但上游行情接口请求越频繁；建议保持 20–45 秒。非交易时段自动降频为 600 秒。" aria-label="巡检间隔说明">?</span>
+                                </label>
                                 <input type="number" step="5" min="10" max="300" class="text-input mono" id="rulePollSec">
                             </div>
                         </div>
