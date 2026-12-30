@@ -59,9 +59,9 @@ assert(html.includes("客观监测"), "Footer must clearly state objective monit
 assert(appJs.includes("function esc("), "app.js must escape dynamic strings before innerHTML");
 assert(appJs.includes("minuteReqSeq"), "app.js must guard async minute chart loads with a request sequence token");
 
-// 7. 校验告警规则表单的 24 项指标与开关均配备鼠标悬浮说明徽标
+// 7. 校验告警规则表单的 26 项指标与开关均配备鼠标悬浮说明徽标
 const tipMatches = [...html.matchAll(/class="help-tip[^"]*"[^>]*data-tip="([^"]+)"/g)];
-assert.strictEqual(tipMatches.length, 24, `Expected 24 rule hover tooltips, got ${tipMatches.length}`);
+assert.strictEqual(tipMatches.length, 26, `Expected 26 rule hover tooltips, got ${tipMatches.length}`);
 for (const [, text] of tipMatches) {
     assert(text.length >= 16, `Tooltip text too short: ${text}`);
 }
@@ -70,9 +70,10 @@ for (const [, text] of tipMatches) {
 const defaultRules = {
     ruleIndexRatio: 1.5,
     ruleIndexMinRet: 0.15,
-    ruleMinRatio: 3.0,
+    ruleIndexCumStep: 1.0,
+    ruleMinRatio: 2.5,
     ruleMinAmtWan: 300.0,
-    ruleRapidPct: 1.5,
+    ruleRapidPct: 1.0,
     ruleRapidVol: 1.8,
     ruleDailyRatio: 2.0,
     ruleVwapRatio: 2.0,

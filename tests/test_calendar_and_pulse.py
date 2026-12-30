@@ -18,6 +18,7 @@ from app.calendar_cn import (
 from app.market_data import parse_qq_5m_bars, parse_sina_5m_bars
 from app.pulse_engine import (
     compute_volume_pulse,
+    extract_index_cumulative_anomalies,
     extract_index_pulse_anomalies,
     summarize_cross_indices,
 )
@@ -223,6 +224,53 @@ class TestPulseParsersAndMath(unittest.TestCase):
         self.assertEqual(events[0]["rule_type"], "index_5m_pulse")
         self.assertEqual(events[0]["direction"], "up")
         self.assertEqual(events[0]["severity"], "critical")
+
+    def test_index_cumulative_move_anomalies(self):
+        def _payload(cum_pct: float):
+            return {
+                "indices": {
+                    "sz399006": {
+                        "status": "ok",
+                        "trade_date": "2026-12-30",
+                        "verdict": {"code": "bleed_down", "label": "缩量阴跌"},
+                        "bars": [
+                            {
+                                "time": "10:30",
+                                "close": 2180.5,
+                                "cum_pct": cum_pct,
+                                "vol_ratio": 1.12,
+                            }
+                        ],
+                    }
+                }
+            }
+
+        rules = {"index_cum_enabled": True, "index_cum_step_pct": 1.0}
+        # -0.8% 未达到 ±1.0% 阶梯
+        self.assertEqual(extract_index_cumulative_anomalies(_payload(-0.8), rules), [])
+
+        # -1.07% 命中 t1 (warn)
+        ev1 = extract_index_cumulative_anomalies(_payload(-1.07), rules)
+        self.assertEqual(len(ev1), 1)
+        self.assertEqual(ev1[0]["rule_type"], "index_cum_move")
+        self.assertEqual(ev1[0]["direction"], "down")
+        self.assertEqual(ev1[0]["severity"], "warn")
+        self.assertEqual(ev1[0]["_dedup_tier"], 1)
+        self.assertEqual(ev1[0]["_dedup_cooldown_minutes"], 1200)
+        self.assertTrue(ev1[0]["event_key"].endswith(":t1"))
+
+        # -2.15% 命中 t2 (critical)
+        ev2 = extract_index_cumulative_anomalies(_payload(-2.15), rules)
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0]["severity"], "critical")
+        self.assertEqual(ev2[0]["_dedup_tier"], 2)
+        self.assertTrue(ev2[0]["event_key"].endswith(":t2"))
+
+        # 关闭开关不触发
+        self.assertEqual(
+            extract_index_cumulative_anomalies(_payload(-2.5), {"index_cum_enabled": False, "index_cum_step_pct": 1.0}),
+            [],
+        )
 
 
 if __name__ == "__main__":
