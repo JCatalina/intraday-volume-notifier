@@ -26,12 +26,7 @@ from app.global_radar import (
 )
 from app.market_data import MarketDataAdapter, market_data
 from app.notifier import NotificationDispatcher
-from app.pulse_engine import (
-    IndexPulseService,
-    extract_index_cumulative_anomalies,
-    extract_index_pulse_anomalies,
-    pulse_service,
-)
+from app.pulse_engine import IndexPulseService, extract_index_pulse_anomalies, pulse_service
 from app.realtime import RealtimeBroker, realtime_broker
 from app.storage import Storage
 
@@ -258,6 +253,28 @@ class MonitorService:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
 
+    def _wait_interruptible(self, total_wait_sec: float, *, chunk_sec: float = 20.0, digest_enabled: bool = True) -> bool:
+        """
+        分段可打断休眠（休市/午休使用）：每 20s 重检一次交易时段与简报窗口，
+        一旦进入 09:15 集合竞价、13:00 午后开盘或定时简报窗口立即唤醒，不再睡满 600s。
+        返回 True 表示收到停止信号应退出循环。
+        """
+        remaining = max(0.0, float(total_wait_sec))
+        start_slot = detect_digest_slot(now_cn()) if digest_enabled else None
+        while remaining > 0.0:
+            step = min(chunk_sec, remaining)
+            if self._stop_event.wait(step):
+                return True
+            remaining -= step
+            cur_now = now_cn()
+            if get_market_session(cur_now)["is_monitor_active"]:
+                return False
+            if digest_enabled:
+                cur_slot = detect_digest_slot(cur_now)
+                if cur_slot is not None and cur_slot != start_slot:
+                    return False
+        return False
+
     def _loop(self) -> None:
         if not self._stop_event.wait(0.8):
             try:
@@ -269,18 +286,23 @@ class MonitorService:
             rules = self.storage.get_rules()
             cur = now_cn()
             session = get_market_session(cur)
+            digest_on = bool(rules.get("digest_enabled", True))
             if session["is_monitor_active"]:
                 wait_sec = max(10, int(rules.get("poll_interval_sec") or settings.poll_interval_sec))
-            elif rules.get("digest_enabled", True) and detect_digest_slot(cur) is not None:
-                # 午间/收盘简报窗口内缩短唤醒间隔，确保简报及时送达
-                wait_sec = min(120, settings.offhours_interval_sec)
+                if self._stop_event.wait(wait_sec):
+                    break
             else:
-                wait_sec = settings.offhours_interval_sec
+                if digest_on and detect_digest_slot(cur) is not None:
+                    wait_sec = min(120, settings.offhours_interval_sec)
+                else:
+                    wait_sec = settings.offhours_interval_sec
+                if self._wait_interruptible(wait_sec, chunk_sec=20.0, digest_enabled=digest_on):
+                    break
 
-            if self._stop_event.wait(wait_sec):
-                break
+            # 醒来后重新获取最新交易时段，避免沿用休眠前的旧 session
+            fresh_session = get_market_session(now_cn())
             try:
-                self.run_cycle(force=session["is_monitor_active"], allow_notify=None)
+                self.run_cycle(force=fresh_session["is_monitor_active"], allow_notify=None)
             except Exception as exc:
                 logger.warning("Monitor cycle error: %s", exc)
                 with self._state_lock:
@@ -385,8 +407,7 @@ class MonitorService:
             pulse_snap = self.pulse.get_snapshot(force=force, now_sh=cur_aware)
             with self._state_lock:
                 self._pulse_snapshot = pulse_snap
-            candidate_events.extend(extract_index_pulse_anomalies(pulse_snap, rules))
-            candidate_events.extend(extract_index_cumulative_anomalies(pulse_snap, rules))
+            candidate_events.extend(extract_index_pulse_anomalies(pulse_snap, rules, expected_date=cur_naive.strftime("%Y-%m-%d")))
 
             # 1b) 外围风向（6 标的：纳指期 / 富时A50 / VIX / 离岸RMB / 韩国KOSPI / 恒生科技）+ 跨市场共振/背离
             global_snap: Optional[Dict[str, Any]] = None
@@ -473,7 +494,7 @@ class MonitorService:
                         continue
                     checked += 1
                     m_data = self.adapter.fetch_minute_series(code, ttl_sec=0.0 if force else 18.0)
-                    confirmed = confirm_radar_recent_activity(cand, m_data, rules)
+                    confirmed = confirm_radar_recent_activity(cand, m_data, rules, now_dt=cur_naive)
                     if confirmed is not None:
                         candidate_events.append(confirmed)
                         confirmed_count += 1
@@ -497,18 +518,8 @@ class MonitorService:
                     sym = str(ev.get("symbol") or "")
                     if sym and self.storage.is_symbol_muted(sym, now_ts=now_ts):
                         continue
-                    tier_prefix = ev.pop("_dedup_tier_prefix", None)
-                    tier_val = ev.pop("_dedup_tier", None)
-                    eff_cooldown = int(ev.pop("_dedup_cooldown_minutes", cooldown_min) or cooldown_min)
                     dedup_key = str(ev.get("event_key") or "")
-                    if tier_prefix and tier_val is not None:
-                        # 单调高水位去重：若当天已发过 >= 当前阶梯的提醒（如 t6），衰减到 t5/t4/t3/t2 一律抑制
-                        if any(
-                            self.storage.is_in_cooldown(f"{tier_prefix}{k}", eff_cooldown, now_ts=now_ts)
-                            for k in range(int(tier_val), 11)
-                        ):
-                            continue
-                    elif dedup_key and self.storage.is_in_cooldown(dedup_key, eff_cooldown, now_ts=now_ts):
+                    if dedup_key and self.storage.is_in_cooldown(dedup_key, cooldown_min, now_ts=now_ts):
                         continue
                     eligible.append(ev)
 
@@ -518,19 +529,31 @@ class MonitorService:
                     else eligible
                 )
 
+                def _dispatch_event(ev_obj: Dict[str, Any]) -> Tuple[List[str], int]:
+                    fn = getattr(self.dispatcher, "dispatch_detailed", None)
+                    if callable(fn):
+                        return fn(ev_obj)
+                    sent_only = self.dispatcher.dispatch(ev_obj)
+                    return sent_only, (len(sent_only) if sent_only else 0)
+
                 for ev in final_events:
                     constituent_keys = ev.pop("_constituent_keys", None) or []
                     dedup_key = str(ev.get("event_key") or "")
                     saved = self.storage.save_event(ev)
-                    keys_to_mark = set(constituent_keys)
-                    if dedup_key:
-                        keys_to_mark.add(dedup_key)
-                    for k in keys_to_mark:
-                        self.storage.mark_cooldown(k, now_ts=now_ts)
-                    sent_channels = self.dispatcher.dispatch(saved)
+                    sent_channels, attempted_ext = _dispatch_event(saved)
                     if sent_channels:
                         saved["notified_channels"] = sent_channels
                         self.storage.update_event_notified(saved["id"], sent_channels)
+                    keys_to_mark = set(constituent_keys)
+                    if dedup_key:
+                        keys_to_mark.add(dedup_key)
+                    # 已启用外部通道全部失败时仅写 45s 短冷却，下一轮自动补发；无外部通道或至少 1 条成功则写完整冷却
+                    if attempted_ext > 0 and not sent_channels:
+                        mark_ts = now_ts - max(0.0, cooldown_min * 60.0 - 45.0)
+                    else:
+                        mark_ts = now_ts
+                    for k in keys_to_mark:
+                        self.storage.mark_cooldown(k, now_ts=mark_ts)
                     self.broker.publish("alert", {"event": saved})
                     emitted.append(saved)
 
@@ -553,11 +576,20 @@ class MonitorService:
                             is_manual=False,
                         )
                         saved_digest = self.storage.save_event(digest_ev)
-                        self.storage.mark_cooldown(digest_key, now_ts=now_ts)
-                        sent_ch = self.dispatcher.dispatch(saved_digest)
+                        fn_d = getattr(self.dispatcher, "dispatch_detailed", None)
+                        if callable(fn_d):
+                            sent_ch, attempted_d = fn_d(saved_digest)
+                        else:
+                            sent_ch = self.dispatcher.dispatch(saved_digest)
+                            attempted_d = len(sent_ch) if sent_ch else 0
                         if sent_ch:
                             saved_digest["notified_channels"] = sent_ch
                             self.storage.update_event_notified(saved_digest["id"], sent_ch)
+                        if attempted_d > 0 and not sent_ch:
+                            digest_mark_ts = now_ts - max(0.0, 1440 * 60.0 - 60.0)
+                        else:
+                            digest_mark_ts = now_ts
+                        self.storage.mark_cooldown(digest_key, now_ts=digest_mark_ts)
                         self.broker.publish("alert", {"event": saved_digest})
                         emitted.append(saved_digest)
 
