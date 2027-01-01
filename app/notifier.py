@@ -14,8 +14,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
+import os
+import socket
 import time
 import urllib.parse
 from typing import Any, Dict, List, Tuple
@@ -132,6 +135,70 @@ def build_channel_request(channel: Dict[str, Any], event: Dict[str, Any], ts: in
     return target, payload, headers
 
 
+_BLOCKED_HOSTNAMES = {
+    "localhost",
+    "localhost.localdomain",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+}
+
+
+def _allow_http_webhook() -> bool:
+    return os.environ.get("IVN_ALLOW_HTTP_WEBHOOK", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.strip("[]"))
+    except ValueError:
+        return False
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_public_url(url: str, *, allow_http: bool | None = None, resolve_dns: bool = False) -> None:
+    """SSRF 防护：默认仅放行 HTTPS，拦截本地回环、私网、链路本地与云元数据地址。"""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    allow_plain = _allow_http_webhook() if allow_http is None else bool(allow_http)
+
+    if scheme == "http" and not allow_plain:
+        raise ValueError("出于安全要求，通知目标地址仅支持 HTTPS 协议（如需本地调试可设置 IVN_ALLOW_HTTP_WEBHOOK=true）")
+    if scheme not in ("http", "https") or not host:
+        raise ValueError("通知目标地址必须为有效的 HTTPS URL")
+
+    if host in _BLOCKED_HOSTNAMES or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"禁止将内网或云元数据地址作为通知目标：{host}")
+
+    # 直接拦截字面量私网 / 回环 / 169.254.169.254 / IPv6 链路本地等地址
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        if _is_forbidden_ip(str(ip)):
+            raise ValueError(f"禁止将私网、回环或云元数据 IP 作为通知目标：{host}")
+    except ValueError as exc:
+        if "禁止将" in str(exc):
+            raise
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            return
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_forbidden_ip(str(sockaddr[0])):
+                raise ValueError(f"目标域名 {host} 解析到受限内网地址，已拦截")
+
+
 def validate_channel_target(channel_type: str, target: str, secret: str = "", extra: Dict[str, Any] | None = None) -> None:
     """
     严格校验通知通道类型与目标地址/格式是否匹配，防止选错机器人类型（如钉钉 URL 配成飞书）。
@@ -175,18 +242,21 @@ def validate_channel_target(channel_type: str, target: str, secret: str = "", ex
         if not is_http or not host.endswith(("feishu.cn", "larksuite.com")):
             hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "feishu" else ""
             raise ValueError(f"飞书机器人地址必须为 open.feishu.cn / larksuite.com 的 HTTPS Webhook{hint}")
+        validate_public_url(tgt)
         return
 
     if ctype == "dingtalk":
         if not is_http or not host.endswith("dingtalk.com"):
             hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "dingtalk" else ""
             raise ValueError(f"钉钉机器人地址必须为 oapi.dingtalk.com 的 HTTPS Webhook{hint}")
+        validate_public_url(tgt)
         return
 
     if ctype == "wecom":
         if not is_http or not host.endswith("qyapi.weixin.qq.com"):
             hint = f"（检测到这是 {label_map.get(known_owner, host or '未知地址')} 地址）" if known_owner and known_owner != "wecom" else ""
             raise ValueError(f"企业微信地址必须为 qyapi.weixin.qq.com 的 HTTPS Webhook{hint}")
+        validate_public_url(tgt)
         return
 
     if ctype == "serverchan":
@@ -194,21 +264,24 @@ def validate_channel_target(channel_type: str, target: str, secret: str = "", ex
             if not host.endswith("ftqq.com"):
                 hint = f"（检测到这是 {label_map.get(known_owner, host)} 地址）" if known_owner else ""
                 raise ValueError(f"Server酱地址必须为 SendKey（SCT...）或 sctapi.ftqq.com 链接{hint}")
+            validate_public_url(tgt)
         elif not tgt.startswith(("SCT", "SCU")) or len(tgt) < 8:
             raise ValueError("Server酱请填写正确的 SendKey（通常以 SCT 开头）或完整推送 URL")
         return
 
     if ctype == "bark":
         if not is_http:
-            raise ValueError("Bark 地址必须为有效的 HTTP/HTTPS 推送 URL（如 https://api.day.app/<Key>）")
+            raise ValueError("Bark 地址必须为有效的 HTTPS 推送 URL（如 https://api.day.app/<Key>）")
         if known_owner in ("feishu", "dingtalk", "wecom", "serverchan", "telegram"):
             raise ValueError(f"当前选择了 Bark，但地址属于 {label_map[known_owner]}，请切换正确的通道类型")
+        validate_public_url(tgt)
         return
 
     if ctype == "telegram":
         if is_http:
             if not host.endswith("api.telegram.org"):
                 raise ValueError("Telegram URL 必须为 https://api.telegram.org/bot<TOKEN>/sendMessage")
+            validate_public_url(tgt)
         elif ":" not in tgt or len(tgt) < 15:
             raise ValueError("Telegram 请填写有效的 BotToken（格式如 123456:ABC...）或完整 sendMessage URL")
         chat_id = str(ext.get("chat_id") or sec).strip()
@@ -218,9 +291,10 @@ def validate_channel_target(channel_type: str, target: str, secret: str = "", ex
 
     # 通用 webhook
     if not is_http:
-        raise ValueError("通用 Webhook 必须为有效的 HTTP/HTTPS URL")
+        raise ValueError("通用 Webhook 必须为有效的 HTTPS URL")
     if known_owner in ("feishu", "dingtalk", "wecom", "serverchan", "telegram"):
         raise ValueError(f"检测到这是 {label_map[known_owner]} 地址，请直接选择「{label_map[known_owner]}」类型以匹配正确消息格式")
+    validate_public_url(tgt)
 
 
 def validate_channel_response(channel_type: str, status_code: int, text: str) -> Tuple[bool, str]:
@@ -293,11 +367,7 @@ class NotificationDispatcher:
                 channel.get("extra") if isinstance(channel.get("extra"), dict) else None,
             )
             url, payload, headers = build_channel_request(channel, event)
-            if not url.startswith(("http://", "https://")):
-                msg = "无效的 HTTP/HTTPS 目标地址"
-                if ch_id:
-                    self.storage.record_channel_delivery(int(ch_id), msg)
-                return False, msg
+            validate_public_url(url, resolve_dns=True)
             resp = http_client.post_json(url, payload, headers=headers, timeout=(3.5, 8.0))
             ok, msg = validate_channel_response(ctype, resp.status_code, resp.text or "")
             if ch_id:
@@ -315,14 +385,21 @@ class NotificationDispatcher:
                 self.storage.record_channel_delivery(int(ch_id), err)
             return False, err
 
-    def dispatch(self, event: Dict[str, Any]) -> List[str]:
+    def dispatch_detailed(self, event: Dict[str, Any]) -> Tuple[List[str], int]:
+        """分发到全部匹配的启用通道，返回 (成功通道名列表, 尝试发送通道数)。"""
         channels = self.storage.list_channels(mask_secrets=False, enabled_only=True)
         sent_names: List[str] = []
+        attempted = 0
         ev_sev = str(event.get("severity") or "warn")
         for ch in channels:
             if not should_send_for_severity(ev_sev, str(ch.get("min_severity") or "warn")):
                 continue
+            attempted += 1
             ok, _msg = self.send_single(ch, event)
             if ok:
                 sent_names.append(str(ch.get("name") or ch.get("channel_type")))
+        return sent_names, attempted
+
+    def dispatch(self, event: Dict[str, Any]) -> List[str]:
+        sent_names, _attempted = self.dispatch_detailed(event)
         return sent_names

@@ -322,6 +322,72 @@ def _is_limit_move(code_raw: str, name: str, pct: float, *, is_up: bool) -> bool
     return pct >= thr if is_up else pct <= -thr
 
 
+
+def parse_sina_1m_bars(
+    payload: Any,
+    prev_close: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[float], str]:
+    """
+    解析新浪 1 分钟 K 线（scale=1）：
+    - 仅保留最新单个交易日 09:30–15:00 数据；
+    - 新浪成交量单位为「股」，统一换算为「手」（÷100）并计算累计 VWAP，与腾讯 1m 结构完全一致。
+    """
+    if not isinstance(payload, list) or not payload:
+        return [], prev_close, ""
+
+    by_date: Dict[str, Dict[str, Tuple[float, float]]] = {}
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        day_raw = str(item.get("day") or "").strip()
+        if len(day_raw) < 16:
+            continue
+        d_str = day_raw[:10]
+        t_str = day_raw[11:16]
+        if t_str < "09:30" or t_str > "15:00":
+            continue
+        px = _f(item.get("close"))
+        vol_shares = _f(item.get("volume"))
+        if px is None or px <= 0 or vol_shares is None or vol_shares < 0:
+            continue
+        by_date.setdefault(d_str, {})[t_str] = (px, vol_shares)
+
+    if not by_date:
+        return [], prev_close, ""
+
+    latest_date = max(by_date.keys())
+    day_map = by_date[latest_date]
+    times = sorted(day_map.keys())
+    if not times:
+        return [], prev_close, ""
+
+    pc = _f(prev_close)
+    if pc is None or pc <= 0:
+        pc = day_map[times[0]][0]
+
+    bars: List[Dict[str, Any]] = []
+    cum_v_hands = 0.0
+    cum_amt_yuan = 0.0
+    for t_str in times:
+        px, vol_shares = day_map[t_str]
+        inc_v_hands = vol_shares / TENCENT_VOL_HAND_TO_SHARE
+        inc_amt_yuan = vol_shares * px
+        cum_v_hands += inc_v_hands
+        cum_amt_yuan += inc_amt_yuan
+        vwap = round(cum_amt_yuan / (cum_v_hands * TENCENT_VOL_HAND_TO_SHARE), 4) if cum_v_hands > 0 else px
+        pct = round((px - pc) / pc * 100.0, 2) if pc and pc > 0 else 0.0
+        bars.append({
+            "time": t_str,
+            "price": round(px, 3),
+            "pct": pct,
+            "vwap": vwap,
+            "vol_hands": round(inc_v_hands, 1),
+            "cum_vol_hands": round(cum_v_hands, 1),
+            "amount_wan": round(inc_amt_yuan / 10000.0, 2),
+        })
+    return bars, pc, latest_date
+
+
 class MarketDataAdapter:
     """面向腾讯主源 + 新浪回退的超轻量行情数据访问层（带受限 LRU 缓存）。"""
 
@@ -387,7 +453,7 @@ class MarketDataAdapter:
         return [], "unavailable"
 
     def fetch_minute_series(self, code: str, ttl_sec: float = 18.0) -> Dict[str, Any]:
-        """拉取个股当日 1 分钟分时（腾讯主源；缓存 18s 防重复拉取）。"""
+        """拉取个股当日 1 分钟分时（腾讯主源 + 新浪 scale=1 回退；缺失日期不伪造当日；缓存 18s）。"""
         sym = full_symbol(code)
         norm = normalize_stock_code(sym)
         now_ts = time.time()
@@ -397,6 +463,11 @@ class MarketDataAdapter:
                 self._minute_cache.move_to_end(norm)
                 return hit[1]
 
+        prev_close: Optional[float] = None
+        live_name = norm
+        last_err = ""
+
+        # 主源：腾讯 minute/query
         url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query"
         try:
             resp = http_client.get(url, params={"code": sym}, headers=HEADERS_QQ, timeout=(3.0, 6.0), retries=1)
@@ -411,39 +482,71 @@ class MarketDataAdapter:
             trade_date = (
                 f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
                 if len(raw_date) == 8 and raw_date.isdigit()
-                else now_cn().strftime("%Y-%m-%d")
+                else ""
             )
             bars, pc = parse_tencent_minute_rows(raw_rows, prev_close=prev_close)
-            result = {
-                "available": bool(bars),
-                "code": norm,
-                "symbol": sym,
-                "name": live_name,
-                "trade_date": trade_date,
-                "prev_close": pc,
-                "source": "qq_1m",
-                "bars": bars,
-            }
             if bars:
+                result = {
+                    "available": True,
+                    "code": norm,
+                    "symbol": sym,
+                    "name": live_name,
+                    "trade_date": trade_date,
+                    "prev_close": pc,
+                    "source": "qq_1m",
+                    "bars": bars,
+                }
                 with self._lock:
                     self._minute_cache[norm] = (now_ts, result)
                     self._minute_cache.move_to_end(norm)
                     while len(self._minute_cache) > self.MAX_CACHE_ENTRIES:
                         self._minute_cache.popitem(last=False)
-            return result
+                return result
         except Exception as exc:
+            last_err = str(exc)[:120]
             logger.warning("Tencent 1m minute fetch failed %s: %s", sym, exc)
-            return {
-                "available": False,
-                "code": norm,
-                "symbol": sym,
-                "name": norm,
-                "trade_date": now_cn().strftime("%Y-%m-%d"),
-                "prev_close": None,
-                "source": "unavailable",
-                "bars": [],
-                "error": str(exc)[:120],
-            }
+
+        # 回退源：新浪 1m K 线（成交量单位为股，已在 parse_sina_1m_bars 统一转为手）
+        sina_url = (
+            "http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            f"CN_MarketData.getKLineData?symbol={sym}&scale=1&ma=no&datalen=250"
+        )
+        try:
+            resp = http_client.get(sina_url, headers=HEADERS_SINA, timeout=(3.0, 6.0), retries=1)
+            if resp.status_code == 200:
+                bars, pc, s_date = parse_sina_1m_bars(resp.json(), prev_close=prev_close)
+                if bars:
+                    result = {
+                        "available": True,
+                        "code": norm,
+                        "symbol": sym,
+                        "name": live_name,
+                        "trade_date": s_date,
+                        "prev_close": pc,
+                        "source": "sina_1m",
+                        "bars": bars,
+                    }
+                    with self._lock:
+                        self._minute_cache[norm] = (now_ts, result)
+                        self._minute_cache.move_to_end(norm)
+                        while len(self._minute_cache) > self.MAX_CACHE_ENTRIES:
+                            self._minute_cache.popitem(last=False)
+                    return result
+        except Exception as exc:
+            last_err = last_err or str(exc)[:120]
+            logger.warning("Sina 1m fallback failed %s: %s", sym, exc)
+
+        return {
+            "available": False,
+            "code": norm,
+            "symbol": sym,
+            "name": live_name,
+            "trade_date": "",
+            "prev_close": prev_close,
+            "source": "unavailable",
+            "bars": [],
+            "error": last_err,
+        }
 
     def fetch_prev_5d_avg_volume(self, code: str, today_date: Optional[str] = None) -> Optional[float]:
         """

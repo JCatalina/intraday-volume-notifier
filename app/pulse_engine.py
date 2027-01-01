@@ -485,8 +485,16 @@ def summarize_cross_indices(indices_map: Dict[str, Dict[str, Any]]) -> Dict[str,
     }
 
 
-def extract_index_pulse_anomalies(pulse_payload: Dict[str, Any], rules: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """从五指数 5m 脉搏快照中提取达到阈值的最新分时量能异动事件（严格因果）。"""
+def extract_index_pulse_anomalies(
+    pulse_payload: Dict[str, Any],
+    rules: Dict[str, Any],
+    expected_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    从五指数 5m 脉搏快照中提取达到阈值的最新分时量能异动事件（严格因果）：
+    - 同时检查最新槽位与上一已收槽位（当新槽 <60s 量比为 None 或跨 5m 边界刚收完时自动回看上一已收槽）；
+    - 若传入 expected_date，非当日历史数据直接跳过。
+    """
     if not rules.get("index_pulse_enabled", True):
         return []
     ratio_thr = float(rules.get("index_pulse_ratio", 1.50))
@@ -499,124 +507,54 @@ def extract_index_pulse_anomalies(pulse_payload: Dict[str, Any], rules: Dict[str
         item = indices_map.get(sym)
         if not isinstance(item, dict) or item.get("status") != "ok":
             continue
+        trade_date = str(item.get("trade_date") or "").strip()
+        if expected_date and trade_date[:10] != expected_date[:10]:
+            continue
         bars = item.get("bars") or []
         if not bars:
             continue
-        # 检查最新一根有效（有量比的）5m bar
-        latest = bars[-1]
-        vr = latest.get("vol_ratio")
-        ret = float(latest.get("bar_ret_pct") or 0.0)
-        if vr is not None and vr >= ratio_thr and abs(ret) >= min_ret:
-            direction = "up" if ret > 0 else "down"
-            dir_text = "放量拉升" if direction == "up" else "放量下杀"
-            severity = "critical" if (vr >= ratio_thr * 1.4 or abs(ret) >= 0.5) else "warn"
-            trade_date = item.get("trade_date") or ""
-            slot_time = latest.get("time") or ""
-            events.append({
-                "event_key": f"index:{sym}:index_5m_pulse:{direction}",
-                "trade_date": trade_date,
-                "event_time": f"{slot_time}:00" if len(slot_time) == 5 else slot_time,
-                "scope": "index",
-                "symbol": sym,
-                "name": meta["name"],
-                "rule_type": "index_5m_pulse",
-                "direction": direction,
-                "severity": severity,
-                "title": f"{meta['name']} 5m {dir_text} ({vr:.2f}x)",
-                "summary": (
-                    f"{slot_time} 槽位 5m 量比达 {vr:.2f}x（较近 {item.get('base_day_count', 0)} 日同时段中位量），"
-                    f"单根涨跌 {ret:+.2f}%，日内累计 {latest.get('cum_pct', 0.0):+.2f}%，"
-                    f"结构状态：{(item.get('verdict') or {}).get('label', '')}"
-                ),
-                "price": latest.get("close"),
-                "change_pct": latest.get("cum_pct"),
-                "vol_ratio": round(float(vr), 2),
-                "amount_wan": None,
-                "metrics": {
-                    "slot_time": slot_time,
-                    "bar_ret_pct": ret,
+        # 检查最新槽位，若新槽不足 60s（vol_ratio=None）或未触发则回看上一已收槽位
+        cand_bars = [bars[-1], bars[-2]] if len(bars) >= 2 else [bars[-1]]
+        for cand in cand_bars:
+            vr = cand.get("vol_ratio")
+            if vr is None:
+                continue
+            ret = float(cand.get("bar_ret_pct") or 0.0)
+            if vr >= ratio_thr and abs(ret) >= min_ret:
+                direction = "up" if ret > 0 else "down"
+                dir_text = "放量拉升" if direction == "up" else "放量下杀"
+                severity = "critical" if (vr >= ratio_thr * 1.4 or abs(ret) >= 0.5) else "warn"
+                slot_time = cand.get("time") or ""
+                events.append({
+                    "event_key": f"index:{sym}:index_5m_pulse:{direction}",
+                    "trade_date": trade_date,
+                    "event_time": f"{slot_time}:00" if len(slot_time) == 5 else slot_time,
+                    "scope": "index",
+                    "symbol": sym,
+                    "name": meta["name"],
+                    "rule_type": "index_5m_pulse",
+                    "direction": direction,
+                    "severity": severity,
+                    "title": f"{meta['name']} 5m {dir_text} ({vr:.2f}x)",
+                    "summary": (
+                        f"{slot_time} 槽位 5m 量比达 {vr:.2f}x（较近 {item.get('base_day_count', 0)} 日同时段中位量），"
+                        f"单根涨跌 {ret:+.2f}%，日内累计 {cand.get('cum_pct', 0.0):+.2f}%，"
+                        f"结构状态：{(item.get('verdict') or {}).get('label', '')}"
+                    ),
+                    "price": cand.get("close"),
+                    "change_pct": cand.get("cum_pct"),
                     "vol_ratio": round(float(vr), 2),
-                    "base_day_count": item.get("base_day_count", 0),
-                    "verdict_code": (item.get("verdict") or {}).get("code"),
-                    "quality_ratio": (item.get("summary") or {}).get("quality_ratio"),
-                },
-            })
-    return events
-
-
-def extract_index_cumulative_anomalies(pulse_payload: Dict[str, Any], rules: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """
-    从五指数 5m 脉搏快照中提取「日内累计涨跌幅阶梯」异动（如 ±1.0%、±2.0%...）。
-    采用单调递增阶梯去重元数据（_dedup_tier_prefix / _dedup_tier），确保同一交易日内
-    震荡或回撤不重复轰炸，仅在跌破/突破更高阶梯时触发。
-    """
-    if not rules.get("index_cum_enabled", True):
-        return []
-    step_pct = max(0.3, float(rules.get("index_cum_step_pct", 1.00)))
-    events: List[Dict[str, Any]] = []
-
-    indices_map = pulse_payload.get("indices") or {}
-    for meta in PULSE_INDICES:
-        sym = meta["symbol"]
-        item = indices_map.get(sym)
-        if not isinstance(item, dict) or item.get("status") != "ok":
-            continue
-        bars = item.get("bars") or []
-        if not bars:
-            continue
-        latest = bars[-1]
-        cum_pct = latest.get("cum_pct")
-        if cum_pct is None:
-            continue
-        cum_f = float(cum_pct)
-        if abs(cum_f) + 1e-9 < step_pct:
-            continue
-
-        tier = min(10, int((abs(cum_f) + 1e-9) // step_pct))
-        if tier < 1:
-            continue
-        direction = "up" if cum_f > 0 else "down"
-        dir_lbl = "日内累计涨超" if direction == "up" else "日内累计跌破"
-        threshold_val = round(tier * step_pct * (1.0 if direction == "up" else -1.0), 2)
-        severity = "critical" if tier >= 2 else "warn"
-        trade_date = str(item.get("trade_date") or "")
-        slot_time = str(latest.get("time") or "")
-        prefix = f"index:{sym}:index_cum_move:{trade_date}:{direction}:t"
-        vr = latest.get("vol_ratio")
-        vr_txt = f"，当前 5m 量比 {float(vr):.2f}x" if vr is not None else ""
-        verdict_lbl = (item.get("verdict") or {}).get("label", "")
-
-        events.append({
-            "event_key": f"{prefix}{tier}",
-            "_dedup_tier_prefix": prefix,
-            "_dedup_tier": tier,
-            "_dedup_cooldown_minutes": 1200,
-            "trade_date": trade_date,
-            "event_time": f"{slot_time}:00" if len(slot_time) == 5 else slot_time,
-            "scope": "index",
-            "symbol": sym,
-            "name": meta["name"],
-            "rule_type": "index_cum_move",
-            "direction": direction,
-            "severity": severity,
-            "title": f"{meta['name']} {dir_lbl} {cum_f:+.2f}%",
-            "summary": (
-                f"{slot_time} 日内累计涨跌触及 {threshold_val:+.2f}% 阶梯（当前 {cum_f:+.2f}%，最新点位 {latest.get('close')}）"
-                f"{vr_txt}，结构状态：{verdict_lbl}（同方向同日仅在突破更高阶梯时再提示）"
-            ),
-            "price": latest.get("close"),
-            "change_pct": round(cum_f, 2),
-            "vol_ratio": round(float(vr), 2) if vr is not None else None,
-            "amount_wan": None,
-            "metrics": {
-                "slot_time": slot_time,
-                "cum_pct": round(cum_f, 2),
-                "step_pct": step_pct,
-                "threshold_pct": threshold_val,
-                "tier": tier,
-                "verdict_code": (item.get("verdict") or {}).get("code"),
-            },
-        })
+                    "amount_wan": None,
+                    "metrics": {
+                        "slot_time": slot_time,
+                        "bar_ret_pct": ret,
+                        "vol_ratio": round(float(vr), 2),
+                        "base_day_count": item.get("base_day_count", 0),
+                        "verdict_code": (item.get("verdict") or {}).get("code"),
+                        "quality_ratio": (item.get("summary") or {}).get("quality_ratio"),
+                    },
+                })
+                break
     return events
 
 

@@ -1121,3 +1121,49 @@
     line-height: 1.5;
     border-radius: 4px;
 }
+
+/* 口令解锁弹窗（IVN_API_TOKEN） */
+.auth-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1200;
+    background: rgba(15, 23, 42, 0.56);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+.auth-modal-backdrop[hidden] {
+    display: none;
+}
+.auth-modal-card {
+    width: 100%;
+    max-width: 400px;
+    background: var(--surface, #ffffff);
+    color: var(--text, #111827);
+    border: 1px solid var(--border, #e5e7eb);
+    border-radius: 14px;
+    padding: 22px 24px;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+}
+.auth-modal-title {
+    margin: 0 0 8px 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+}
+.auth-modal-desc {
+    margin: 0 0 14px 0;
+    font-size: 0.85rem;
+    color: var(--muted, #6b7280);
+    line-height: 1.5;
+}
+.auth-modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.auth-modal-error {
+    font-size: 0.82rem;
+    color: #dc2626;
+}

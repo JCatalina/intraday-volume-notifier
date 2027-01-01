@@ -50,8 +50,31 @@ function fmtRatio(val, fallback = "—") {
     return `${Number(val).toFixed(2)}x`;
 }
 
+function showAuthModal(errMsg = "") {
+    const modal = document.getElementById("authModal");
+    if (!modal) return;
+    modal.hidden = false;
+    const errEl = document.getElementById("authError");
+    if (errEl) {
+        errEl.textContent = errMsg;
+        errEl.hidden = !errMsg;
+    }
+    document.getElementById("authTokenInput")?.focus();
+}
+
+function hideAuthModal() {
+    const modal = document.getElementById("authModal");
+    if (modal) modal.hidden = true;
+    const errEl = document.getElementById("authError");
+    if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+    }
+}
+
 async function apiJson(url, options = {}) {
     const res = await fetch(url, {
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...(options.headers || {}) },
         ...options,
     });
@@ -61,6 +84,10 @@ async function apiJson(url, options = {}) {
         data = text ? JSON.parse(text) : {};
     } catch (_) {
         data = { message: text };
+    }
+    if (res.status === 401) {
+        showAuthModal(data.detail || data.message || "访问口令无效或已过期，请重新解锁");
+        throw new Error(data.detail || data.message || "Unauthorized");
     }
     if (!res.ok) {
         throw new Error(data.detail || data.message || `HTTP ${res.status}`);
@@ -684,8 +711,6 @@ function fillRulesForm(r) {
     setCheck("ruleIndexEnabled", r.index_pulse_enabled);
     setVal("ruleIndexRatio", r.index_pulse_ratio);
     setVal("ruleIndexMinRet", r.index_pulse_min_ret_pct);
-    setCheck("ruleIndexCumEnabled", r.index_cum_enabled ?? true);
-    setVal("ruleIndexCumStep", r.index_cum_step_pct ?? 1.0);
     setCheck("ruleMinEnabled", r.minute_spike_enabled);
     setVal("ruleMinRatio", r.minute_spike_ratio);
     setVal("ruleMinAmtWan", r.minute_min_amount_wan);
@@ -1173,8 +1198,6 @@ function bindEvents() {
                     index_pulse_enabled: chk("ruleIndexEnabled"),
                     index_pulse_ratio: num("ruleIndexRatio"),
                     index_pulse_min_ret_pct: num("ruleIndexMinRet"),
-                    index_cum_enabled: chk("ruleIndexCumEnabled"),
-                    index_cum_step_pct: num("ruleIndexCumStep"),
                     minute_spike_enabled: chk("ruleMinEnabled"),
                     minute_spike_ratio: num("ruleMinRatio"),
                     minute_min_amount_wan: num("ruleMinAmtWan"),
@@ -1246,8 +1269,51 @@ function bindEvents() {
     });
 }
 
+function bindAuthModal() {
+    document.getElementById("authForm")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const input = document.getElementById("authTokenInput");
+        const btn = document.getElementById("authSubmitBtn");
+        const token = (input?.value || "").trim();
+        if (!token) return;
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch("/api/auth/login", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ token }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                showAuthModal(data.detail || data.message || "口令校验失败");
+                return;
+            }
+            if (input) input.value = "";
+            hideAuthModal();
+            showToast("已解锁", "访问会话已建立，正在加载实时行情", "up");
+            await refreshOverview();
+            connectSSE();
+            refreshHealthPanel();
+        } catch (err) {
+            showAuthModal(err.message || "网络异常，请重试");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    });
+}
+
 async function bootstrap() {
     bindEvents();
+    bindAuthModal();
+    try {
+        const authRes = await fetch("/api/auth/status", { credentials: "same-origin" });
+        const authData = await authRes.json().catch(() => ({}));
+        if (authData.auth_required && !authData.authenticated) {
+            showAuthModal("");
+            return;
+        }
+    } catch (_) {}
     await refreshOverview();
     connectSSE();
     refreshHealthPanel();

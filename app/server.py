@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import hmac
 import io
 import logging
@@ -88,6 +89,36 @@ class MuteSymbolBody(BaseModel):
     minutes: int = Field(60, ge=1, le=1440)
 
 
+class AuthLoginBody(BaseModel):
+    token: str = Field(..., min_length=1, max_length=512)
+
+
+AUTH_COOKIE_NAME = "ivn_session"
+_AUTH_EXEMPT_PATHS = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+
+def _session_cookie_value(api_token: str) -> str:
+    return hmac.new(api_token.encode("utf-8"), b"ivn-session-cookie-v1", hashlib.sha256).hexdigest()
+
+
+def _is_request_authenticated(request: Request, required: str) -> bool:
+    if not required:
+        return True
+    provided = (request.headers.get("x-api-token") or "").strip()
+    if not provided:
+        auth_h = request.headers.get("authorization") or ""
+        if auth_h.lower().startswith("bearer "):
+            provided = auth_h[7:].strip()
+    if not provided:
+        provided = (request.query_params.get("token") or "").strip()
+    if provided and hmac.compare_digest(provided, required):
+        return True
+    cookie_val = (request.cookies.get(AUTH_COOKIE_NAME) or "").strip()
+    if cookie_val and hmac.compare_digest(cookie_val, _session_cookie_value(required)):
+        return True
+    return False
+
+
 def create_app(
     *,
     storage: Optional[Storage] = None,
@@ -118,23 +149,54 @@ def create_app(
     app.state.monitor = mon
     app.state.dispatcher = dispatcher
 
-    # 可选极简访问令牌中间件（仅在配置 IVN_API_TOKEN 时启用，/api/health 始终免鉴权）
+    # 可选极简访问令牌中间件（配置 IVN_API_TOKEN 时保护所有业务 /api/*，支持 Header / Bearer / Query / HttpOnly Cookie）
     @app.middleware("http")
     async def optional_token_guard(request: Request, call_next):
         required = settings.api_token
         path = request.url.path
-        if not required or path == "/api/health" or not path.startswith("/api/"):
+        if not required or path in _AUTH_EXEMPT_PATHS or not path.startswith("/api/"):
             return await call_next(request)
-        provided = (request.headers.get("x-api-token") or "").strip()
-        if not provided:
-            auth_h = request.headers.get("authorization") or ""
-            if auth_h.lower().startswith("bearer "):
-                provided = auth_h[7:].strip()
-        if not provided:
-            provided = (request.query_params.get("token") or "").strip()
-        if not provided or not hmac.compare_digest(provided, required):
+        if not _is_request_authenticated(request, required):
             return JSONResponse(status_code=401, content={"status": "error", "message": "Unauthorized: 缺少或无效的访问令牌"})
         return await call_next(request)
+
+    @app.get("/api/auth/status")
+    def api_auth_status(request: Request):
+        required = settings.api_token
+        return {
+            "status": "ok",
+            "auth_required": bool(required),
+            "authenticated": _is_request_authenticated(request, required),
+        }
+
+    @app.post("/api/auth/login")
+    def api_auth_login(body: AuthLoginBody, request: Request):
+        required = settings.api_token
+        if not required:
+            return {"status": "ok", "auth_required": False, "authenticated": True}
+        if not hmac.compare_digest(body.token.strip(), required):
+            raise HTTPException(status_code=401, detail="访问口令错误，请重试")
+        is_https = (
+            request.url.scheme == "https"
+            or (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https"
+        )
+        resp = JSONResponse({"status": "ok", "auth_required": True, "authenticated": True})
+        resp.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=_session_cookie_value(required),
+            max_age=30 * 86400,
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+            path="/",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    def api_auth_logout():
+        resp = JSONResponse({"status": "ok", "authenticated": False})
+        resp.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+        return resp
 
     # ------------------------------------------------------------------
     # 系统健康与概览

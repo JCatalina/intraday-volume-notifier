@@ -48,13 +48,11 @@ DEFAULT_RULES: Dict[str, Any] = {
     "index_pulse_enabled": True,
     "index_pulse_ratio": 1.50,
     "index_pulse_min_ret_pct": 0.15,
-    "index_cum_enabled": True,
-    "index_cum_step_pct": 1.00,
     "minute_spike_enabled": True,
-    "minute_spike_ratio": 2.50,
+    "minute_spike_ratio": 3.00,
     "minute_min_amount_wan": 300.0,
     "rapid_move_enabled": True,
-    "rapid_move_pct": 1.00,
+    "rapid_move_pct": 1.50,
     "rapid_move_vol_ratio": 1.80,
     "daily_surge_enabled": True,
     "daily_proj_ratio": 2.00,
@@ -119,6 +117,10 @@ class Storage:
             conn.execute("PRAGMA cache_size=-2000;")  # ~2 MiB page cache cap
             self._conn = conn
         return self._conn
+
+    def _can_sync_cloud(self) -> bool:
+        """仅当 Firestore 冷启动恢复成功后才允许回写云端，防止降级本地种子覆盖云端真实配置。"""
+        return bool(self.sync_client is not None and self.sync_client.hydrated)
 
     def close(self) -> None:
         with self._lock:
@@ -433,8 +435,6 @@ class Storage:
             "index_pulse_enabled": (bool, None, None),
             "index_pulse_ratio": (float, 1.1, 6.0),
             "index_pulse_min_ret_pct": (float, 0.02, 5.0),
-            "index_cum_enabled": (bool, None, None),
-            "index_cum_step_pct": (float, 0.3, 5.0),
             "minute_spike_enabled": (bool, None, None),
             "minute_spike_ratio": (float, 1.5, 15.0),
             "minute_min_amount_wan": (float, 10.0, 50000.0),
@@ -498,7 +498,7 @@ class Storage:
                 ("rules", json.dumps(cur, ensure_ascii=False), now_s),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             self.sync_client.set_doc(COLL_SETTINGS, "rules", cur)
         return cur
 
@@ -609,7 +609,7 @@ class Storage:
             conn.commit()
         res = self.get_watchlist_item(code)
         assert res is not None
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             self.sync_client.set_doc(COLL_WATCHLIST, code, res)
         return res
 
@@ -627,7 +627,7 @@ class Storage:
             )
             changed = cur.rowcount > 0
             conn.commit()
-        if changed and self.sync_client is not None:
+        if changed and self._can_sync_cloud():
             item = self.get_watchlist_item(norm)
             if item is not None:
                 self.sync_client.set_doc(COLL_WATCHLIST, norm, item)
@@ -641,7 +641,7 @@ class Storage:
             cur = conn.execute("DELETE FROM watchlist WHERE code = ?", (norm,))
             conn.commit()
             deleted = cur.rowcount > 0
-        if deleted and self.sync_client is not None:
+        if deleted and self._can_sync_cloud():
             self.sync_client.delete_doc(COLL_WATCHLIST, norm)
         return deleted
 
@@ -718,7 +718,7 @@ class Storage:
             )
             conn.commit()
             cid = int(cur.lastrowid)
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             raw_res = self.get_channel(cid, mask_secrets=False)
             if raw_res is not None:
                 self.sync_client.set_doc(COLL_CHANNELS, str(cid), raw_res)
@@ -768,7 +768,7 @@ class Storage:
                 ),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             raw_res = self.get_channel(channel_id, mask_secrets=False)
             if raw_res is not None:
                 self.sync_client.set_doc(COLL_CHANNELS, str(channel_id), raw_res)
@@ -783,7 +783,7 @@ class Storage:
                 (str(status_text)[:160], now_s, int(channel_id)),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             raw_res = self.get_channel(channel_id, mask_secrets=False)
             if raw_res is not None:
                 self.sync_client.set_doc(COLL_CHANNELS, str(channel_id), raw_res)
@@ -794,7 +794,7 @@ class Storage:
             cur = conn.execute("DELETE FROM notify_channels WHERE id = ?", (int(channel_id),))
             conn.commit()
             deleted = cur.rowcount > 0
-        if deleted and self.sync_client is not None:
+        if deleted and self._can_sync_cloud():
             self.sync_client.delete_doc(COLL_CHANNELS, str(channel_id))
         return deleted
 
@@ -822,7 +822,7 @@ class Storage:
                 (dedup_key, ts, now_s),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             self.sync_client.set_doc(
                 COLL_COOLDOWNS,
                 cooldown_doc_id(dedup_key),
@@ -847,7 +847,7 @@ class Storage:
                 (dk, until_ts, until_str),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             self.sync_client.set_doc(
                 COLL_COOLDOWNS,
                 cooldown_doc_id(dk),
@@ -880,7 +880,7 @@ class Storage:
             cur = conn.execute("DELETE FROM cooldowns WHERE dedup_key = ?", (dk,))
             conn.commit()
             removed = cur.rowcount > 0
-        if removed and self.sync_client is not None:
+        if removed and self._can_sync_cloud():
             self.sync_client.delete_doc(COLL_COOLDOWNS, cooldown_doc_id(dk), retries=0)
         return removed
 
@@ -935,7 +935,7 @@ class Storage:
         saved["metrics"] = metrics
         saved["notified_channels"] = notified
         saved["is_simulated"] = bool(event.get("is_simulated"))
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             self.sync_client.set_doc(COLL_EVENTS, str(eid), saved, retries=0)
         return saved
 
@@ -947,7 +947,7 @@ class Storage:
                 (json.dumps(channels, ensure_ascii=False), int(event_id)),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             with self._lock:
                 row = self._connect().execute("SELECT * FROM alert_events WHERE id = ?", (int(event_id),)).fetchone()
             if row is not None:
@@ -970,7 +970,7 @@ class Storage:
                 (payload_str, int(event_id)),
             )
             conn.commit()
-        if self.sync_client is not None:
+        if self._can_sync_cloud():
             with self._lock:
                 row = self._connect().execute("SELECT * FROM alert_events WHERE id = ?", (int(event_id),)).fetchone()
             if row is not None:
@@ -1071,7 +1071,7 @@ class Storage:
                 cur = conn.execute("DELETE FROM alert_events")
             conn.commit()
             count = cur.rowcount
-        if self.sync_client is not None and deleted_ids:
+        if self._can_sync_cloud() and deleted_ids:
             for eid in deleted_ids[:120]:
                 self.sync_client.delete_doc(COLL_EVENTS, str(eid), retries=0)
         return count
@@ -1120,4 +1120,5 @@ class Storage:
         }
         if self.sync_client is not None:
             info["firestore"] = self.sync_client.status()
+            info["firestore_readonly_degraded"] = not bool(self.sync_client.hydrated)
         return info
