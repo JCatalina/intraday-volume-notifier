@@ -229,14 +229,40 @@ class LightHttpClient:
         *,
         headers: Optional[Dict[str, str]] = None,
         timeout: Tuple[float, float] = (3.5, 8.0),
+        retries: int = 1,
     ) -> requests.Response:
         import json
 
-        req_headers = {"Content-Type": "application/json; charset=utf-8"}
+        base_headers = {"Content-Type": "application/json; charset=utf-8"}
         if headers:
-            req_headers.update(headers)
+            base_headers.update(headers)
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        return self.session().post(url, data=body, headers=req_headers, timeout=timeout)
+        attempts = max(1, int(retries) + 1)
+        last_exc: Optional[Exception] = None
+        last_resp: Optional[requests.Response] = None
+        for idx in range(attempts):
+            req_headers = dict(base_headers)
+            if idx > 0:
+                req_headers["Connection"] = "close"
+            try:
+                resp = self.session().post(url, data=body, headers=req_headers, timeout=timeout)
+                last_resp = resp
+                if (resp.status_code == 429 or resp.status_code >= 500) and idx + 1 < attempts:
+                    self.reset_session()
+                    time.sleep(0.3 * (idx + 1))
+                    continue
+                return resp
+            except requests.RequestException as exc:
+                last_exc = exc
+                self.reset_session()
+                if idx + 1 < attempts:
+                    time.sleep(0.3 * (idx + 1))
+                else:
+                    raise
+        if last_resp is not None:
+            return last_resp
+        assert last_exc is not None
+        raise last_exc
 
 
 http_client = LightHttpClient()

@@ -9,6 +9,7 @@ services:
       PORT: "8080"
       APP_HOST: "0.0.0.0"
       IVN_DATA_DIR: "/app/data"
+      # 公网部署请务必通过 .env 或环境变量设置非空强口令（例如 IVN_API_TOKEN=your-strong-secret）
       IVN_API_TOKEN: "${IVN_API_TOKEN:-}"
       IVN_POLL_INTERVAL_SEC: "${IVN_POLL_INTERVAL_SEC:-25}"
       IVN_OFFHOURS_INTERVAL_SEC: "${IVN_OFFHOURS_INTERVAL_SEC:-600}"

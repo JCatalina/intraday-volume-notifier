@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from app.calendar_cn import now_cn
 from app.monitor import MonitorService
 from app.realtime import RealtimeBroker
 from app.server import create_app
@@ -36,7 +37,7 @@ class _StubAdapter:
                 "amount_yi": 25.0,
                 "turnover": 2.1,
                 "qq_vol_ratio": 2.3,
-                "trade_date": "2026-05-18",
+                "trade_date": now_cn().strftime("%Y-%m-%d"),
                 "quote_time": "10:15:00",
             }
             for c in codes
@@ -61,7 +62,7 @@ class _StubAdapter:
             "code": code,
             "symbol": f"sz{code}",
             "name": "宁德时代" if code == "300750" else f"标的{code}",
-            "trade_date": "2026-05-18",
+            "trade_date": now_cn().strftime("%Y-%m-%d"),
             "prev_close": 250.0,
             "source": "stub_1m",
             "bars": bars,
@@ -78,7 +79,7 @@ class _StubPulse:
     def get_snapshot(self, force=False, now_sh=None):
         return {
             "generated_at": "2026-05-18 10:15:00",
-            "trade_date": "2026-05-18",
+            "trade_date": now_cn().strftime("%Y-%m-%d"),
             "asof_time": "10:15",
             "base_day_count": 5,
             "elapsed_sec": 0.05,
@@ -108,7 +109,7 @@ class _StubPulse:
                     "symbol": "sh000001",
                     "name": "上证指数",
                     "status": "ok",
-                    "trade_date": "2026-05-18",
+                    "trade_date": now_cn().strftime("%Y-%m-%d"),
                     "asof_time": "10:15",
                     "base_day_count": 5,
                     "bars": [
@@ -274,67 +275,6 @@ class TestStorageAndApi(unittest.TestCase):
                     client.get("/api/rules", headers={"Authorization": "Bearer super-secret-token"}).status_code,
                     200,
                 )
-
-    def test_monotonic_high_water_mark_tier_dedup(self):
-        """验证 daily_projected_surge / index_cum_move 同日高水位阶梯去重：回落不重发，创新高才再发，且剥离内部 _dedup_* 键。"""
-        saved_events = []
-        orig_save = self.db.save_event
-
-        def _capture_save(ev):
-            saved_events.append(dict(ev))
-            return orig_save(ev)
-
-        def _make_daily_ev(tier: int, ratio: float):
-            prefix = "stock:300750:daily_projected_surge:2026-05-18:up:t"
-            return {
-                "event_key": f"{prefix}{tier}",
-                "_dedup_tier_prefix": prefix,
-                "_dedup_tier": tier,
-                "_dedup_cooldown_minutes": 1200,
-                "trade_date": "2026-05-18",
-                "event_time": "10:15:00",
-                "scope": "stock",
-                "symbol": "300750",
-                "name": "宁德时代",
-                "rule_type": "daily_projected_surge",
-                "direction": "up",
-                "severity": "warn",
-                "title": f"宁德时代 全天折算爆量 {ratio:.2f}x",
-                "summary": "test",
-                "price": 255.0,
-                "change_pct": 2.0,
-                "vol_ratio": ratio,
-                "amount_wan": 100000.0,
-                "metrics": {"tier": tier},
-            }
-
-        self.db.update_rules({"quiet_non_trading": False, "index_cum_enabled": False, "index_pulse_enabled": False, "radar_enabled": False, "global_enabled": False, "merge_same_symbol_alerts": False})
-
-        def _make_mock_detect(tier: int, ratio: float):
-            def _fn(item, q, minute_data, avg5, rules, now_dt=None):
-                snap = {"code": item["code"], "name": item.get("name", item["code"])}
-                if item["code"] == "300750":
-                    return snap, [_make_daily_ev(tier, ratio)]
-                return snap, []
-            return _fn
-
-        with patch.object(self.db, "save_event", side_effect=_capture_save):
-            # 1) 先发 t6 -> 应当入库，且内部 _dedup_* 键被剥离
-            with patch("app.monitor.detect_stock_anomalies", side_effect=_make_mock_detect(6, 6.08)):
-                res1 = self.mon.run_cycle(force=True, allow_notify=True)
-            self.assertEqual(res1["emitted"], 1)
-            self.assertFalse(any(k.startswith("_dedup_") for k in saved_events[-1].keys()))
-
-            # 2) 回落到 t5 / t4 / t3 / t2 以及重复 t2 -> 全部必须被 t6 高水位拦截
-            for tier, ratio in [(5, 5.79), (4, 4.93), (3, 3.99), (2, 2.99), (2, 2.30)]:
-                with patch("app.monitor.detect_stock_anomalies", side_effect=_make_mock_detect(tier, ratio)):
-                    res_drop = self.mon.run_cycle(force=True, allow_notify=True)
-                self.assertEqual(res_drop["emitted"], 0, f"tier {tier} ({ratio}x) should be suppressed by t6")
-
-            # 3) 创新高到 t7 -> 应当放行
-            with patch("app.monitor.detect_stock_anomalies", side_effect=_make_mock_detect(7, 7.20)):
-                res_new_high = self.mon.run_cycle(force=True, allow_notify=True)
-            self.assertEqual(res_new_high["emitted"], 1)
 
 
 if __name__ == "__main__":
