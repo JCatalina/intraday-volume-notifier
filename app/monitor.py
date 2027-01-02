@@ -520,6 +520,7 @@ class MonitorService:
             now_ts = time.time()
             if can_notify:
                 eligible: List[Dict[str, Any]] = []
+                key_cooldowns: Dict[str, int] = {}
                 for ev in candidate_events:
                     sym = str(ev.get("symbol") or "")
                     if sym and self.storage.is_symbol_muted(sym, now_ts=now_ts):
@@ -537,6 +538,8 @@ class MonitorService:
                             continue
                     elif dedup_key and self.storage.is_in_cooldown(dedup_key, eff_cooldown, now_ts=now_ts):
                         continue
+                    if dedup_key:
+                        key_cooldowns[dedup_key] = max(key_cooldowns.get(dedup_key, 0), eff_cooldown)
                     eligible.append(ev)
 
                 final_events = (
@@ -564,11 +567,12 @@ class MonitorService:
                     if dedup_key:
                         keys_to_mark.add(dedup_key)
                     # 已启用外部通道全部失败时仅写 45s 短冷却，下一轮自动补发；无外部通道或至少 1 条成功则写完整冷却
-                    if attempted_ext > 0 and not sent_channels:
-                        mark_ts = now_ts - max(0.0, cooldown_min * 60.0 - 45.0)
-                    else:
-                        mark_ts = now_ts
                     for k in keys_to_mark:
+                        if attempted_ext > 0 and not sent_channels:
+                            k_cd = key_cooldowns.get(k, cooldown_min)
+                            mark_ts = now_ts - max(0.0, k_cd * 60.0 - 45.0)
+                        else:
+                            mark_ts = now_ts
                         self.storage.mark_cooldown(k, now_ts=mark_ts)
                     self.broker.publish("alert", {"event": saved})
                     emitted.append(saved)
