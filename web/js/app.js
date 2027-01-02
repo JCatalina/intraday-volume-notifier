@@ -711,6 +711,8 @@ function fillRulesForm(r) {
     setCheck("ruleIndexEnabled", r.index_pulse_enabled);
     setVal("ruleIndexRatio", r.index_pulse_ratio);
     setVal("ruleIndexMinRet", r.index_pulse_min_ret_pct);
+    setCheck("ruleIndexCumEnabled", r.index_cum_enabled ?? true);
+    setVal("ruleIndexCumStep", r.index_cum_step_pct ?? 1.0);
     setCheck("ruleMinEnabled", r.minute_spike_enabled);
     setVal("ruleMinRatio", r.minute_spike_ratio);
     setVal("ruleMinAmtWan", r.minute_min_amount_wan);
@@ -1198,6 +1200,8 @@ function bindEvents() {
                     index_pulse_enabled: chk("ruleIndexEnabled"),
                     index_pulse_ratio: num("ruleIndexRatio"),
                     index_pulse_min_ret_pct: num("ruleIndexMinRet"),
+                    index_cum_enabled: chk("ruleIndexCumEnabled"),
+                    index_cum_step_pct: num("ruleIndexCumStep"),
                     minute_spike_enabled: chk("ruleMinEnabled"),
                     minute_spike_ratio: num("ruleMinRatio"),
                     minute_min_amount_wan: num("ruleMinAmtWan"),

@@ -26,7 +26,12 @@ from app.global_radar import (
 )
 from app.market_data import MarketDataAdapter, market_data
 from app.notifier import NotificationDispatcher
-from app.pulse_engine import IndexPulseService, extract_index_pulse_anomalies, pulse_service
+from app.pulse_engine import (
+    IndexPulseService,
+    extract_index_cumulative_anomalies,
+    extract_index_pulse_anomalies,
+    pulse_service,
+)
 from app.realtime import RealtimeBroker, realtime_broker
 from app.storage import Storage
 
@@ -408,6 +413,7 @@ class MonitorService:
             with self._state_lock:
                 self._pulse_snapshot = pulse_snap
             candidate_events.extend(extract_index_pulse_anomalies(pulse_snap, rules, expected_date=cur_naive.strftime("%Y-%m-%d")))
+            candidate_events.extend(extract_index_cumulative_anomalies(pulse_snap, rules, expected_date=cur_naive.strftime("%Y-%m-%d")))
 
             # 1b) 外围风向（6 标的：纳指期 / 富时A50 / VIX / 离岸RMB / 韩国KOSPI / 恒生科技）+ 跨市场共振/背离
             global_snap: Optional[Dict[str, Any]] = None
@@ -518,8 +524,18 @@ class MonitorService:
                     sym = str(ev.get("symbol") or "")
                     if sym and self.storage.is_symbol_muted(sym, now_ts=now_ts):
                         continue
+                    tier_prefix = ev.pop("_dedup_tier_prefix", None)
+                    tier_val = ev.pop("_dedup_tier", None)
+                    eff_cooldown = int(ev.pop("_dedup_cooldown_minutes", cooldown_min) or cooldown_min)
                     dedup_key = str(ev.get("event_key") or "")
-                    if dedup_key and self.storage.is_in_cooldown(dedup_key, cooldown_min, now_ts=now_ts):
+                    if tier_prefix and tier_val is not None:
+                        # 单调高水位去重：若当天已发过 >= 当前阶梯的提醒（如 t6），衰减到 t5/t4/t3/t2 一律抑制
+                        if any(
+                            self.storage.is_in_cooldown(f"{tier_prefix}{k}", eff_cooldown, now_ts=now_ts)
+                            for k in range(int(tier_val), 11)
+                        ):
+                            continue
+                    elif dedup_key and self.storage.is_in_cooldown(dedup_key, eff_cooldown, now_ts=now_ts):
                         continue
                     eligible.append(ev)
 

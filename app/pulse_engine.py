@@ -558,6 +558,88 @@ def extract_index_pulse_anomalies(
     return events
 
 
+def extract_index_cumulative_anomalies(
+    pulse_payload: Dict[str, Any],
+    rules: Dict[str, Any],
+    expected_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    提取五指数「日内累计涨跌阶梯」异动（弥补慢速阴跌/慢涨不触发单根 5m 放量的盲区）。
+    采用单调递增阶梯去重元数据（_dedup_tier_prefix / _dedup_tier），确保同一交易日内
+    震荡或回撤不重复轰炸，仅在跌破/突破更高阶梯时触发。
+    """
+    if not rules.get("index_cum_enabled", True):
+        return []
+    step_pct = max(0.3, float(rules.get("index_cum_step_pct", 1.00)))
+    events: List[Dict[str, Any]] = []
+
+    indices_map = pulse_payload.get("indices") or {}
+    for meta in PULSE_INDICES:
+        sym = meta["symbol"]
+        item = indices_map.get(sym)
+        if not isinstance(item, dict) or item.get("status") != "ok":
+            continue
+        trade_date = str(item.get("trade_date") or "").strip()
+        if expected_date and trade_date[:10] != expected_date[:10]:
+            continue
+        bars = item.get("bars") or []
+        if not bars:
+            continue
+        latest = bars[-1]
+        cum_pct = latest.get("cum_pct")
+        if cum_pct is None:
+            continue
+        cum_f = float(cum_pct)
+        if abs(cum_f) + 1e-9 < step_pct:
+            continue
+
+        tier = min(10, int((abs(cum_f) + 1e-9) // step_pct))
+        if tier < 1:
+            continue
+        direction = "up" if cum_f > 0 else "down"
+        dir_lbl = "日内累计涨超" if direction == "up" else "日内累计跌破"
+        threshold_val = round(tier * step_pct * (1.0 if direction == "up" else -1.0), 2)
+        severity = "critical" if tier >= 2 else "warn"
+        slot_time = str(latest.get("time") or "")
+        prefix = f"index:{sym}:index_cum_move:{trade_date}:{direction}:t"
+        vr = latest.get("vol_ratio")
+        vr_txt = f"，当前 5m 量比 {float(vr):.2f}x" if vr is not None else ""
+        verdict_lbl = (item.get("verdict") or {}).get("label", "")
+
+        events.append({
+            "event_key": f"{prefix}{tier}",
+            "_dedup_tier_prefix": prefix,
+            "_dedup_tier": tier,
+            "_dedup_cooldown_minutes": 1200,
+            "trade_date": trade_date,
+            "event_time": f"{slot_time}:00" if len(slot_time) == 5 else slot_time,
+            "scope": "index",
+            "symbol": sym,
+            "name": meta["name"],
+            "rule_type": "index_cum_move",
+            "direction": direction,
+            "severity": severity,
+            "title": f"{meta['name']} {dir_lbl} {cum_f:+.2f}%",
+            "summary": (
+                f"{slot_time} 日内累计涨跌触及 {threshold_val:+.2f}% 阶梯（当前 {cum_f:+.2f}%，最新点位 {latest.get('close')}）"
+                f"{vr_txt}，结构状态：{verdict_lbl}（同方向同日仅在突破更高阶梯时再提示）"
+            ),
+            "price": latest.get("close"),
+            "change_pct": round(cum_f, 2),
+            "vol_ratio": round(float(vr), 2) if vr is not None else None,
+            "amount_wan": None,
+            "metrics": {
+                "slot_time": slot_time,
+                "cum_pct": round(cum_f, 2),
+                "step_pct": step_pct,
+                "threshold_pct": threshold_val,
+                "tier": tier,
+                "verdict_code": (item.get("verdict") or {}).get("code"),
+            },
+        })
+    return events
+
+
 class IndexPulseService:
     """五指数 5m 脉搏轻量服务（单线程顺序拉取，零线程池开销，TTL 缓存 + 陈旧兜底）。"""
 

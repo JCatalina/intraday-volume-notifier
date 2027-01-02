@@ -323,6 +323,9 @@ def detect_stock_anomalies(
         mode_txt = f"去U折算(进度{int(prog['progress'] * 100)}%)" if prog["is_intraday"] else "收盘实量"
         events.append({
             "event_key": f"stock:{code}:daily_projected_surge:{trade_date}:t{tier}",
+            "_dedup_tier_prefix": f"stock:{code}:daily_projected_surge:{trade_date}:t",
+            "_dedup_tier": tier,
+            "_dedup_cooldown_minutes": 1200,
             "trade_date": trade_date,
             "event_time": latest_time,
             "scope": "stock",
@@ -333,10 +336,10 @@ def detect_stock_anomalies(
             "severity": sev,
             "title": f"{name}({code}) 日内累积折算放量 {projected_daily_ratio:.2f}x",
             "summary": (
-                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（按阶梯 {tier}x+ 首次提示，非单分钟异动），"
+                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（当天仅在创新高阶梯 {tier}x+ 时提示，非单分钟异动），"
                 f"当前成交额 {amount_yi:.2f} 亿，涨跌幅 {chg_v:+.2f}%"
                 if amount_yi is not None else
-                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（按阶梯 {tier}x+ 首次提示，非单分钟异动），涨跌幅 {chg_v:+.2f}%"
+                f"{mode_txt} 相对前5日均量达 {projected_daily_ratio:.2f}x（当天仅在创新高阶梯 {tier}x+ 时提示，非单分钟异动），涨跌幅 {chg_v:+.2f}%"
             ),
             "price": price,
             "change_pct": change_pct,
